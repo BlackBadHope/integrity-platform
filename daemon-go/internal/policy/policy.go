@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -65,21 +66,24 @@ type SecretRule struct {
 
 // EvidenceGateConfig defines required evidence freshness settings.
 type EvidenceGateConfig struct {
-	Enabled        bool     `json:"enabled"`
-	MaxAgeSeconds  int      `json:"max_age_seconds"`
-	RequiredChecks []string `json:"required_checks"`
+	Enabled               bool     `json:"enabled"`
+	MaxAgeSeconds         int      `json:"max_age_seconds"`
+	RequiredChecks        []string `json:"required_checks"`
+	FailClosedOnDirtyTree bool     `json:"fail_closed_on_dirty_tree,omitempty"`
 }
 
 // Bundle is the compiled local representation of an ExecutionFirewallPolicy.
 type Bundle struct {
-	APIVersion    string             `json:"apiVersion"`
-	TenantID      string             `json:"tenant_id"`
-	Revision      string             `json:"revision"`
-	Killswitch    KillswitchMode     `json:"killswitch"`
-	JITRules      []JITRule          `json:"jit_rules"`
-	EvidenceGate  EvidenceGateConfig `json:"evidence_gate"`
-	SecretRules   []SecretRule       `json:"secret_rules"`
-	compiledReady bool
+	APIVersion          string             `json:"apiVersion"`
+	TenantID            string             `json:"tenant_id"`
+	Revision            string             `json:"revision"`
+	Killswitch          KillswitchMode     `json:"killswitch"`
+	OfflineFallbackMode KillswitchMode     `json:"offline_fallback_mode,omitempty"`
+	LeaseTTLSeconds     int                `json:"lease_ttl_seconds,omitempty"`
+	JITRules            []JITRule          `json:"jit_rules"`
+	EvidenceGate        EvidenceGateConfig `json:"evidence_gate"`
+	SecretRules         []SecretRule       `json:"secret_rules"`
+	compiledReady       bool
 }
 
 // Decision is the sub-millisecond evaluation output returned by integrityd.
@@ -172,6 +176,198 @@ func (b *Bundle) Compile() error {
 	}
 	b.compiledReady = true
 	return nil
+}
+
+type bundleProbe struct {
+	Kind       string          `json:"kind"`
+	Spec       json.RawMessage `json:"spec"`
+	Killswitch json.RawMessage `json:"killswitch"`
+}
+
+type schemaMetadata struct {
+	Name     string `json:"name"`
+	TenantID string `json:"tenant_id"`
+	Revision string `json:"revision"`
+}
+
+type schemaKillswitch struct {
+	DefaultMode         KillswitchMode `json:"default_mode"`
+	OfflineFallbackMode KillswitchMode `json:"offline_fallback_mode"`
+	LeaseTTLSeconds     int            `json:"lease_ttl_seconds"`
+}
+
+type schemaJITSection struct {
+	Rules []JITRule `json:"rules"`
+}
+
+type schemaEvidenceTier struct {
+	Name           string   `json:"name"`
+	AppliesTo      []string `json:"applies_to_categories"`
+	RequiredChecks []string `json:"required_checks"`
+	MaxAgeSeconds  int      `json:"max_age_seconds"`
+}
+
+type schemaEvidenceGate struct {
+	Enabled               bool                 `json:"enabled"`
+	MaxAgeSeconds         int                  `json:"max_age_seconds"`
+	FailClosedOnDirtyTree bool                 `json:"fail_closed_on_dirty_tree"`
+	RequiredChecks        []string             `json:"required_checks"`
+	Tiers                 []schemaEvidenceTier `json:"tiers"`
+}
+
+type schemaSecretRedaction struct {
+	Mode  string       `json:"mode"`
+	Rules []SecretRule `json:"rules"`
+}
+
+type schemaSpec struct {
+	Killswitch      schemaKillswitch      `json:"killswitch"`
+	JITGoTokens     schemaJITSection      `json:"jit_go_tokens"`
+	JITSudoGate     schemaJITSection      `json:"jit_sudo_gate"`
+	EvidenceGate    schemaEvidenceGate    `json:"evidence_gate"`
+	SecretRedaction schemaSecretRedaction `json:"secret_redaction"`
+}
+
+type schemaPolicyDoc struct {
+	APIVersion      string                `json:"apiVersion"`
+	Kind            string                `json:"kind"`
+	Metadata        schemaMetadata        `json:"metadata"`
+	Spec            *schemaSpec           `json:"spec"`
+	Killswitch      schemaKillswitch      `json:"killswitch"`
+	JITGoTokens     schemaJITSection      `json:"jit_go_tokens"`
+	JITSudoGate     schemaJITSection      `json:"jit_sudo_gate"`
+	EvidenceGate    schemaEvidenceGate    `json:"evidence_gate"`
+	SecretRedaction schemaSecretRedaction `json:"secret_redaction"`
+}
+
+// LoadBundleBytes parses either the flat compiled Bundle JSON format or the nested
+// ExecutionFirewallPolicy JSON format (both top-level policy/integrity.schema.json
+// and spec-wrapped manifests) and compiles all regex rules.
+func LoadBundleBytes(raw []byte) (*Bundle, error) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("policy bundle JSON is empty")
+	}
+
+	var probe bundleProbe
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return nil, fmt.Errorf("parse policy bundle JSON: %w", err)
+	}
+
+	ksTrimmed := bytes.TrimSpace(probe.Killswitch)
+	specTrimmed := bytes.TrimSpace(probe.Spec)
+	isNested := probe.Kind == "ExecutionFirewallPolicy" ||
+		(len(specTrimmed) > 0 && !bytes.Equal(specTrimmed, []byte("null"))) ||
+		(len(ksTrimmed) > 0 && ksTrimmed[0] == '{')
+
+	if !isNested {
+		var flat Bundle
+		if err := json.Unmarshal(trimmed, &flat); err != nil {
+			return nil, fmt.Errorf("parse flat policy bundle: %w", err)
+		}
+		if flat.APIVersion == "" {
+			flat.APIVersion = "integrity.dev/v2"
+		}
+		if flat.TenantID == "" {
+			flat.TenantID = "tenant-default"
+		}
+		if flat.Killswitch == "" {
+			flat.Killswitch = ModeOpen
+		}
+		if flat.Killswitch.Severity() < 0 {
+			return nil, fmt.Errorf("invalid killswitch mode %q", flat.Killswitch)
+		}
+		if flat.OfflineFallbackMode != "" && flat.OfflineFallbackMode.Severity() < 0 {
+			return nil, fmt.Errorf("invalid offline_fallback_mode %q", flat.OfflineFallbackMode)
+		}
+		if err := flat.Compile(); err != nil {
+			return nil, err
+		}
+		return &flat, nil
+	}
+
+	var doc schemaPolicyDoc
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return nil, fmt.Errorf("parse ExecutionFirewallPolicy JSON: %w", err)
+	}
+
+	ks := doc.Killswitch
+	ev := doc.EvidenceGate
+	sr := doc.SecretRedaction
+	var jitRules []JITRule
+	jitRules = append(jitRules, doc.JITGoTokens.Rules...)
+	jitRules = append(jitRules, doc.JITSudoGate.Rules...)
+
+	if doc.Spec != nil {
+		ks = doc.Spec.Killswitch
+		ev = doc.Spec.EvidenceGate
+		sr = doc.Spec.SecretRedaction
+		jitRules = nil
+		jitRules = append(jitRules, doc.Spec.JITGoTokens.Rules...)
+		jitRules = append(jitRules, doc.Spec.JITSudoGate.Rules...)
+	}
+
+	mode := ks.DefaultMode
+	if mode == "" {
+		mode = ModeOpen
+	}
+	if mode.Severity() < 0 {
+		return nil, fmt.Errorf("invalid killswitch.default_mode %q", mode)
+	}
+	if ks.OfflineFallbackMode != "" && ks.OfflineFallbackMode.Severity() < 0 {
+		return nil, fmt.Errorf("invalid killswitch.offline_fallback_mode %q", ks.OfflineFallbackMode)
+	}
+
+	requiredChecks := make([]string, 0, len(ev.RequiredChecks))
+	seenChecks := make(map[string]bool)
+	for _, c := range ev.RequiredChecks {
+		c = strings.TrimSpace(c)
+		if c != "" && !seenChecks[c] {
+			seenChecks[c] = true
+			requiredChecks = append(requiredChecks, c)
+		}
+	}
+	if len(requiredChecks) == 0 {
+		for _, tier := range ev.Tiers {
+			for _, c := range tier.RequiredChecks {
+				c = strings.TrimSpace(c)
+				if c != "" && !seenChecks[c] {
+					seenChecks[c] = true
+					requiredChecks = append(requiredChecks, c)
+				}
+			}
+		}
+	}
+
+	apiVersion := strings.TrimSpace(doc.APIVersion)
+	if apiVersion == "" {
+		apiVersion = "integrity.dev/v2"
+	}
+	tenantID := strings.TrimSpace(doc.Metadata.TenantID)
+	if tenantID == "" {
+		tenantID = "tenant-default"
+	}
+
+	b := &Bundle{
+		APIVersion:          apiVersion,
+		TenantID:            tenantID,
+		Revision:            strings.TrimSpace(doc.Metadata.Revision),
+		Killswitch:          mode,
+		OfflineFallbackMode: ks.OfflineFallbackMode,
+		LeaseTTLSeconds:     ks.LeaseTTLSeconds,
+		JITRules:            jitRules,
+		EvidenceGate: EvidenceGateConfig{
+			Enabled:               ev.Enabled,
+			MaxAgeSeconds:         ev.MaxAgeSeconds,
+			RequiredChecks:        requiredChecks,
+			FailClosedOnDirtyTree: ev.FailClosedOnDirtyTree,
+		},
+		SecretRules: sr.Rules,
+	}
+	if err := b.Compile(); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // DigestSHA256 computes a deterministic SHA-256 fingerprint of the policy bundle.

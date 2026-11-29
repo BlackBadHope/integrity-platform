@@ -97,3 +97,153 @@ func TestShellChainedAndFullPathBypassDetection(t *testing.T) {
 		t.Fatalf("expected benign echo command allowed, got %+v", benign)
 	}
 }
+
+func TestLoadBundleBytesFlatAndSchemaFormats(t *testing.T) {
+	// 1. Flat Bundle JSON format
+	flatJSON := []byte(`{
+		"apiVersion": "integrity.dev/v2",
+		"tenant_id": "tenant-flat",
+		"revision": "r1",
+		"killswitch": "OPEN",
+		"jit_rules": [
+			{"id": "r-ssh", "category": "ssh", "action": "require_jit_go", "match_commands": ["ssh "], "require_evidence_gate": false}
+		],
+		"evidence_gate": {"enabled": false, "max_age_seconds": 600, "required_checks": ["unit-tests"]},
+		"secret_rules": [
+			{"id": "TEST_SECRET", "pattern": "SECRET_[0-9]{6}", "action": "block", "severity": "critical"}
+		]
+	}`)
+	flatBundle, err := LoadBundleBytes(flatJSON)
+	if err != nil {
+		t.Fatalf("LoadBundleBytes(flat) failed: %v", err)
+	}
+	if flatBundle.TenantID != "tenant-flat" || flatBundle.Killswitch != ModeOpen || len(flatBundle.JITRules) != 1 {
+		t.Fatalf("unexpected flat bundle: %+v", flatBundle)
+	}
+	if dec := flatBundle.EvaluateCommand("echo SECRET_123456", false, false); dec.Allowed || dec.Category != "secrets" {
+		t.Fatalf("expected flat bundle secret rule to block, got %+v", dec)
+	}
+
+	// 2. Top-level ExecutionFirewallPolicy JSON matching policy/integrity.schema.json
+	schemaJSON := []byte(`{
+		"apiVersion": "integrity.dev/v2",
+		"kind": "ExecutionFirewallPolicy",
+		"metadata": {
+			"name": "acme-prod",
+			"tenant_id": "tenant-schema-top",
+			"revision": "2026.11.29-r2"
+		},
+		"killswitch": {
+			"default_mode": "READ_ONLY",
+			"offline_fallback_mode": "LOCKDOWN",
+			"lease_ttl_seconds": 180
+		},
+		"jit_go_tokens": {
+			"enforce_single_use_nonce": true,
+			"max_ttl_seconds": 900,
+			"rules": [
+				{
+					"id": "jit-tf",
+					"category": "terraform",
+					"action": "require_jit_go",
+					"match_commands": ["terraform apply"],
+					"deny_arg_patterns": ["-auto-approve"],
+					"ttl_seconds": 600,
+					"require_evidence_gate": true
+				}
+			]
+		},
+		"evidence_gate": {
+			"enabled": true,
+			"max_age_seconds": 1200,
+			"fail_closed_on_dirty_tree": true,
+			"tiers": [
+				{
+					"name": "prod",
+					"applies_to_categories": ["terraform"],
+					"required_checks": ["unit-tests", "secret-scan"],
+					"max_age_seconds": 1200
+				}
+			]
+		},
+		"secret_redaction": {
+			"mode": "block_on_match",
+			"rules": [
+				{"id": "AWS_ACCESS_KEY_ID", "pattern": "(?:AKIA|ASIA)[0-9A-Z]{16}", "action": "block", "severity": "critical"}
+			]
+		}
+	}`)
+	topBundle, err := LoadBundleBytes(schemaJSON)
+	if err != nil {
+		t.Fatalf("LoadBundleBytes(top-level schema) failed: %v", err)
+	}
+	if topBundle.TenantID != "tenant-schema-top" || topBundle.Killswitch != ModeReadOnly || topBundle.OfflineFallbackMode != ModeLockdown || topBundle.LeaseTTLSeconds != 180 {
+		t.Fatalf("unexpected top-level schema bundle: %+v", topBundle)
+	}
+	if !topBundle.EvidenceGate.FailClosedOnDirtyTree || len(topBundle.EvidenceGate.RequiredChecks) != 2 {
+		t.Fatalf("unexpected evidence_gate from schema tiers: %+v", topBundle.EvidenceGate)
+	}
+	if dec := topBundle.EvaluateCommand("terraform apply plan.out", true, true); dec.Allowed || dec.Mode != ModeReadOnly {
+		t.Fatalf("expected READ_ONLY schema bundle to block terraform apply, got %+v", dec)
+	}
+
+	// 3. Nested spec.* ExecutionFirewallPolicy JSON format
+	specJSON := []byte(`{
+		"apiVersion": "integrity.dev/v2",
+		"kind": "ExecutionFirewallPolicy",
+		"metadata": {
+			"name": "acme-spec",
+			"tenant_id": "tenant-schema-spec",
+			"revision": "r3"
+		},
+		"spec": {
+			"killswitch": {
+				"default_mode": "OPEN",
+				"offline_fallback_mode": "READ_ONLY",
+				"lease_ttl_seconds": 240
+			},
+			"jit_sudo_gate": {
+				"rules": [
+					{
+						"id": "jit-deploy",
+						"category": "deploy",
+						"action": "require_jit_go",
+						"match_commands": ["kubectl apply"],
+						"ttl_seconds": 300,
+						"require_evidence_gate": true
+					}
+				]
+			},
+			"evidence_gate": {
+				"enabled": true,
+				"max_age_seconds": 900,
+				"fail_closed_on_dirty_tree": true,
+				"required_checks": ["unit-tests"]
+			},
+			"secret_redaction": {
+				"mode": "block_on_match",
+				"rules": [
+					{"id": "SPEC_TOKEN", "pattern": "tok_live_[a-z0-9]{12}", "action": "block", "severity": "critical"}
+				]
+			}
+		}
+	}`)
+	specBundle, err := LoadBundleBytes(specJSON)
+	if err != nil {
+		t.Fatalf("LoadBundleBytes(spec schema) failed: %v", err)
+	}
+	if specBundle.TenantID != "tenant-schema-spec" || specBundle.Killswitch != ModeOpen || len(specBundle.JITRules) != 1 || specBundle.JITRules[0].ID != "jit-deploy" {
+		t.Fatalf("unexpected spec schema bundle: %+v", specBundle)
+	}
+	if dec := specBundle.EvaluateCommand("echo tok_live_abcdefgh1234", false, false); dec.Allowed || dec.Category != "secrets" {
+		t.Fatalf("expected spec secret rule to block, got %+v", dec)
+	}
+	if dec := specBundle.EvaluateCommand("kubectl apply -f app.yaml", false, true); dec.Allowed || dec.Action != "require_jit_go" {
+		t.Fatalf("expected spec jit_sudo_gate rule to require_jit_go, got %+v", dec)
+	}
+
+	// 4. Invalid killswitch mode fails closed
+	if _, err := LoadBundleBytes([]byte(`{"kind":"ExecutionFirewallPolicy","spec":{"killswitch":{"default_mode":"BOGUS"}}}`)); err == nil {
+		t.Fatal("expected error for invalid killswitch.default_mode")
+	}
+}

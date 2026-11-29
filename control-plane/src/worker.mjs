@@ -22,6 +22,60 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
 });
 
+const DEFAULT_ALLOWED_ORIGINS = new Set(["https://integrity.subnet.zp.ua"]);
+const LOCALHOST_ORIGIN_RE = /^http:\/\/localhost(?::\d{1,5})?$/;
+
+/**
+ * Resolve strictly allowlisted CORS origin (exact production origin, `http://localhost:*`,
+ * or explicit `env.CORS_ALLOWED_ORIGINS` comma-separated entries). Returns `null` if not allowed.
+ * @param {Request} request
+ * @param {object} env
+ * @returns {string | null}
+ */
+function resolveAllowedOrigin(request, env) {
+  const origin = (request.headers.get("Origin") || "").trim();
+  if (!origin) return null;
+  if (DEFAULT_ALLOWED_ORIGINS.has(origin) || LOCALHOST_ORIGIN_RE.test(origin)) {
+    return origin;
+  }
+  if (typeof env?.CORS_ALLOWED_ORIGINS === "string" && env.CORS_ALLOWED_ORIGINS.trim().length > 0) {
+    const extra = env.CORS_ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean);
+    if (extra.includes(origin)) {
+      return origin;
+    }
+  }
+  return null;
+}
+
+/**
+ * Attach allowlisted CORS headers + `Vary: Origin` to an HTTP response when `allowedOrigin` is matched.
+ * @param {Response} response
+ * @param {string | null} allowedOrigin
+ * @returns {Response}
+ */
+function withCorsHeaders(response, allowedOrigin) {
+  if (!allowedOrigin) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", allowedOrigin);
+  headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  headers.set(
+    "Access-Control-Allow-Headers",
+    "Authorization, Content-Type, X-Integrity-Tenant, X-Bootstrap-Secret",
+  );
+  headers.set("Access-Control-Max-Age", "600");
+  const existingVary = headers.get("Vary");
+  if (!existingVary) {
+    headers.set("Vary", "Origin");
+  } else if (!existingVary.toLowerCase().includes("origin")) {
+    headers.set("Vary", `${existingVary}, Origin`);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function withSecurityHeaders(response, extraHeaders = {}) {
   const headers = new Headers(response.headers);
   for (const [k, v] of Object.entries(BASE_SECURITY_HEADERS)) {
@@ -142,6 +196,26 @@ async function resolvePublicJwks(env) {
  * @param {object} env
  */
 export async function handleRequest(request, env) {
+  const allowedOrigin = resolveAllowedOrigin(request, env);
+  const rawOrigin = (request.headers.get("Origin") || "").trim();
+  const method = request.method.toUpperCase();
+
+  // 0. Strict allowlisted CORS preflight (OPTIONS)
+  if (method === "OPTIONS") {
+    if (rawOrigin && !allowedOrigin) {
+      return json(403, {
+        error: "CORS_ORIGIN_FORBIDDEN",
+        message: "Origin is not allowlisted for Integrity Control Plane CORS",
+      });
+    }
+    return withCorsHeaders(withSecurityHeaders(new Response(null, { status: 204 })), allowedOrigin);
+  }
+
+  const response = await handleRequestInner(request, env);
+  return withCorsHeaders(response, allowedOrigin);
+}
+
+async function handleRequestInner(request, env) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const path = url.pathname;
@@ -218,6 +292,48 @@ export async function handleRequest(request, env) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ label: body.label || "initial-tenant-owner" }),
+      }),
+    );
+    return withSecurityHeaders(resp);
+  }
+
+  // 3c. Billing Bridge plan provisioning / suspension (protected by BILLING_BRIDGE_SECRET or TENANT_BOOTSTRAP_SECRET)
+  if (method === "POST" && path === "/api/v2/billing/provision") {
+    const billingSecret = typeof env.BILLING_BRIDGE_SECRET === "string" ? env.BILLING_BRIDGE_SECRET.trim() : "";
+    const bootstrapSecret = typeof env.TENANT_BOOTSTRAP_SECRET === "string" ? env.TENANT_BOOTSTRAP_SECRET.trim() : "";
+    const candidateSecrets = [billingSecret, bootstrapSecret].filter(Boolean);
+    if (candidateSecrets.length === 0) {
+      return json(503, {
+        error: "BILLING_PROVISION_DISABLED",
+        message: "Billing provisioning bridge is not enabled on this deployment",
+      });
+    }
+    const providedSecret = (request.headers.get("X-Bootstrap-Secret") || "").trim();
+    const matched = providedSecret.length > 0 && candidateSecrets.some((s) => timingSafeEqualString(providedSecret, s));
+    if (!matched) {
+      return json(401, { error: "UNAUTHORIZED", message: "Invalid billing provisioning secret" });
+    }
+    if (!request.headers.get("X-Integrity-Tenant")) {
+      return json(400, {
+        error: "TENANT_REQUIRED",
+        message: "Explicit X-Integrity-Tenant header is required for billing provisioning",
+      });
+    }
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return json(400, { error: "BAD_REQUEST", message: "Valid JSON body is required" });
+    }
+    const resp = await stub.fetch(
+      doRequest(tenantId, "/internal/billing/provision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          plan_tier: body.plan_tier,
+          max_hosts: body.max_hosts,
+          subscription_id: body.subscription_id ?? null,
+          reason: body.reason ?? "billing_webhook",
+          actor: { actorType: "billing_bridge", actorId: "creem-webhook" },
+        }),
       }),
     );
     return withSecurityHeaders(resp);
@@ -378,6 +494,35 @@ export async function handleRequest(request, env) {
         doRequest(tenantId, `/internal/keys/${keyId}`, {
           method: "DELETE",
           headers: { "X-Actor-Id": principal.key_id },
+        }),
+      );
+      return withSecurityHeaders(resp);
+    }
+
+    // GET /api/v2/overview
+    if (method === "GET" && path === "/api/v2/overview") {
+      const denied = authorize(principal, ["tenant_owner", "operator", "auditor"], ["hosts:read", "overview:read"]);
+      if (denied) return denied;
+      const resp = await stub.fetch(doRequest(tenantId, "/internal/overview", { method: "GET" }));
+      return withSecurityHeaders(resp);
+    }
+
+    // POST /api/v2/go/issue
+    if (method === "POST" && path === "/api/v2/go/issue") {
+      const denied = authorize(principal, ["tenant_owner", "operator"], "go:issue");
+      if (denied) return denied;
+      const body = await request.json();
+      const resp = await stub.fetch(
+        doRequest(tenantId, "/internal/go/issue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            category: body.category,
+            command_sha256: body.command_sha256,
+            ttl_seconds: body.ttl_seconds,
+            issued_to: body.issued_to,
+            actor: { actorType: principal.role, actorId: principal.key_id },
+          }),
         }),
       );
       return withSecurityHeaders(resp);

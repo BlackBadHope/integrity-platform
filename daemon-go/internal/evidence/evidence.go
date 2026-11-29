@@ -1,10 +1,13 @@
 package evidence
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -74,6 +77,97 @@ func (c *Cache) HasFresh(workspaceDigest string, requiredChecks []string, maxAge
 		}
 	}
 	return true, "fresh evidence verified"
+}
+
+// SaveToFile atomically persists the evidence cache receipts to a JSON file.
+func (c *Cache) SaveToFile(path string) error {
+	c.mu.RLock()
+	raw, err := json.MarshalIndent(c.receipts, "", "  ")
+	c.mu.RUnlock()
+	if err != nil {
+		return fmt.Errorf("marshal evidence cache: %w", err)
+	}
+	raw = append(raw, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create evidence cache dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".evidence-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp evidence file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write temp evidence file: %w", err)
+	}
+	_ = tmp.Chmod(0o600)
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close temp evidence file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return fmt.Errorf("rename evidence cache file: %w", err)
+	}
+	return nil
+}
+
+// LoadFromFile loads persisted evidence receipts from a JSON file into the cache.
+func (c *Cache) LoadFromFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read evidence cache file: %w", err)
+	}
+	var loaded map[string]map[string]Receipt
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return fmt.Errorf("parse evidence cache JSON: %w", err)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.receipts == nil {
+		c.receipts = make(map[string]map[string]Receipt)
+	}
+	for digest, checks := range loaded {
+		if checks == nil {
+			continue
+		}
+		dst, ok := c.receipts[digest]
+		if !ok {
+			dst = make(map[string]Receipt, len(checks))
+			c.receipts[digest] = dst
+		}
+		for checkName, rec := range checks {
+			dst[checkName] = rec
+		}
+	}
+	return nil
+}
+
+// IsGitWorktreeDirty reports whether the git repository containing cwd has
+// uncommitted staged, unstaged, or untracked changes. Non-git directories return (false, nil).
+func IsGitWorktreeDirty(cwd string) (bool, error) {
+	if strings.TrimSpace(cwd) == "" {
+		return false, nil
+	}
+	if _, err := findGitDir(cwd); err != nil {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
+	cmd.Dir = cwd
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("git status --porcelain failed: %w", err)
+	}
+	return strings.TrimSpace(string(out)) != "", nil
 }
 
 // ComputeWorkspaceDigest hashes .git/HEAD (+ resolved ref) and .git/index in <1ms without spawning git.

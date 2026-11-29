@@ -482,4 +482,214 @@ export async function verifyWitnessReceiptOffline(receipt, jwks, prevReceipt = n
   };
 }
 
+/**
+ * Sign a single-use JIT GO-Token as a compact EdDSA JWS (`b64u(header).b64u(payload).b64u(sig)`),
+ * wire-compatible with `daemon-go/internal/gotoken/gotoken.go`.
+ *
+ * Protected header: `{ alg: "EdDSA", typ: "IGOT+jwt", kid }`
+ * Payload claims: `{ tenant_id, nonce, category, command_sha256, issued_to, iat, exp }`
+ *
+ * Fails closed (`SIGNING_KEY_UNAVAILABLE`) if `keyRing` has no active Ed25519 signing key.
+ *
+ * @param {WitnessKeyRing} keyRing
+ * @param {{
+ *   tenant_id: string,
+ *   nonce: string,
+ *   category?: string,
+ *   command_sha256?: string,
+ *   issued_to?: string,
+ *   iat?: number,
+ *   exp: number,
+ * }} claims
+ * @returns {Promise<string>}
+ */
+export async function signGoToken(keyRing, claims) {
+  if (!keyRing || typeof keyRing.getActiveKid !== "function" || typeof keyRing.sign !== "function") {
+    const err = new Error("No active Ed25519 signing key available (fail-closed)");
+    err.code = "SIGNING_KEY_UNAVAILABLE";
+    throw err;
+  }
+  const kid = keyRing.getActiveKid();
+
+  if (!claims || typeof claims !== "object") {
+    throw new Error("claims must be an object");
+  }
+  if (typeof claims.tenant_id !== "string" || claims.tenant_id.trim().length === 0) {
+    throw new Error("claims.tenant_id is required");
+  }
+  if (typeof claims.nonce !== "string" || claims.nonce.trim().length < 16) {
+    throw new Error("claims.nonce must be at least 16 characters");
+  }
+  if (!Number.isInteger(claims.exp) || claims.exp <= 0) {
+    throw new Error("claims.exp must be a positive integer Unix timestamp");
+  }
+  const iat =
+    Number.isInteger(claims.iat) && claims.iat > 0 ? claims.iat : Math.floor(Date.now() / 1000);
+
+  const header = {
+    alg: "EdDSA",
+    typ: "IGOT+jwt",
+    kid,
+  };
+
+  /** @type {Record<string, unknown>} */
+  const payload = {
+    tenant_id: claims.tenant_id.trim(),
+    nonce: claims.nonce.trim(),
+  };
+  if (typeof claims.category === "string" && claims.category.trim().length > 0) {
+    payload.category = claims.category.trim();
+  }
+  if (typeof claims.command_sha256 === "string" && claims.command_sha256.trim().length > 0) {
+    payload.command_sha256 = claims.command_sha256.trim().toLowerCase();
+  }
+  if (typeof claims.issued_to === "string" && claims.issued_to.trim().length > 0) {
+    payload.issued_to = claims.issued_to.trim();
+  }
+  payload.iat = iat;
+  payload.exp = claims.exp;
+
+  const headerB64u = toBase64Url(textEncoder.encode(JSON.stringify(header)));
+  const payloadB64u = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
+  const signingInput = `${headerB64u}.${payloadB64u}`;
+  const { signatureB64u } = await keyRing.sign(signingInput);
+  return `${signingInput}.${signatureB64u}`;
+}
+
+/**
+ * Verify a compact EdDSA JWS JIT GO-Token completely offline against a public JWKS document.
+ * Mirrors the cryptographic & claim validation semantics of `daemon-go/internal/gotoken/gotoken.go`.
+ *
+ * @param {string} token
+ * @param {{ keys: Array<object> }} jwks
+ * @param {{ nowUnix?: number, expectedTenantId?: string, expectedCategory?: string, expectedCommandSha256?: string }} [opts]
+ * @returns {Promise<{ valid: boolean, errors: string[], header: object | null, claims: object | null }>}
+ */
+export async function verifyGoTokenOffline(token, jwks, opts = {}) {
+  const errors = [];
+  if (typeof token !== "string" || token.trim().length === 0) {
+    return { valid: false, errors: ["Missing JIT GO-Token"], header: null, claims: null };
+  }
+  if (!jwks || !Array.isArray(jwks.keys)) {
+    return { valid: false, errors: ["JWKS must contain a keys array"], header: null, claims: null };
+  }
+
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) {
+    return {
+      valid: false,
+      errors: ["Malformed JIT GO-Token: expected EdDSA JWS (header.payload.signature)"],
+      header: null,
+      claims: null,
+    };
+  }
+
+  let header = null;
+  let claims = null;
+  try {
+    header = JSON.parse(textDecoder.decode(fromBase64Url(parts[0])));
+  } catch {
+    return { valid: false, errors: ["Invalid GO-Token header encoding or JSON"], header: null, claims: null };
+  }
+
+  if (!header || typeof header !== "object") {
+    errors.push("GO-Token header must be a JSON object");
+  } else {
+    if (header.alg !== "EdDSA") {
+      errors.push(`Unsupported GO-Token alg '${header.alg}' (required: EdDSA)`);
+    }
+    if (header.typ && header.typ !== "IGOT+jwt") {
+      errors.push(`Unexpected GO-Token typ '${header.typ}' (expected: IGOT+jwt)`);
+    }
+    if (typeof header.kid !== "string" || header.kid.trim().length === 0) {
+      errors.push("Missing GO-Token kid");
+    }
+  }
+
+  try {
+    claims = JSON.parse(textDecoder.decode(fromBase64Url(parts[1])));
+  } catch {
+    return { valid: false, errors: ["Invalid GO-Token payload encoding or JSON"], header, claims: null };
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors, header, claims };
+  }
+
+  const jwk = jwks.keys.find((k) => k && k.kid === header.kid && k.kty === "OKP" && k.crv === "Ed25519");
+  if (!jwk) {
+    errors.push(`No matching Ed25519 JWK found for kid=${header.kid}`);
+    return { valid: false, errors, header, claims };
+  }
+
+  try {
+    const publicKey = await importEd25519PublicJwk(jwk);
+    const sigBytes = fromBase64Url(parts[2]);
+    if (sigBytes.length !== 64) {
+      errors.push("Invalid Ed25519 GO-Token signature length");
+    } else {
+      const signingInput = `${parts[0]}.${parts[1]}`;
+      const sigValid = await crypto.subtle.verify(
+        "Ed25519",
+        publicKey,
+        sigBytes,
+        textEncoder.encode(signingInput),
+      );
+      if (!sigValid) {
+        errors.push("Ed25519 GO-Token signature verification failed");
+      }
+    }
+  } catch (err) {
+    errors.push(`GO-Token signature verification threw: ${err.message}`);
+  }
+
+  if (!claims || typeof claims !== "object") {
+    errors.push("GO-Token claims must be a JSON object");
+    return { valid: false, errors, header, claims };
+  }
+
+  if (typeof claims.tenant_id !== "string" || claims.tenant_id.trim().length === 0) {
+    errors.push("Missing claims.tenant_id");
+  } else if (opts.expectedTenantId && claims.tenant_id !== opts.expectedTenantId) {
+    errors.push(`GO-Token tenant_id '${claims.tenant_id}' does not match '${opts.expectedTenantId}'`);
+  }
+
+  const cleanNonce = typeof claims.nonce === "string" ? claims.nonce.trim() : "";
+  if (cleanNonce.length < 16 || cleanNonce.length > 256) {
+    errors.push("GO-Token nonce must be between 16 and 256 characters");
+  }
+
+  const nowUnix = Number.isInteger(opts.nowUnix) ? opts.nowUnix : Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(claims.exp) || claims.exp <= nowUnix) {
+    errors.push("GO-Token is expired");
+  }
+  if (Number.isInteger(claims.iat) && claims.iat > nowUnix + 60) {
+    errors.push("GO-Token iat is in the future");
+  }
+
+  if (
+    opts.expectedCategory &&
+    claims.category &&
+    claims.category !== "*" &&
+    claims.category.toLowerCase() !== opts.expectedCategory.toLowerCase()
+  ) {
+    errors.push(`GO-Token category '${claims.category}' does not authorize '${opts.expectedCategory}'`);
+  }
+
+  if (
+    opts.expectedCommandSha256 &&
+    claims.command_sha256 &&
+    claims.command_sha256.toLowerCase() !== opts.expectedCommandSha256.toLowerCase()
+  ) {
+    errors.push("GO-Token command_sha256 binding mismatch");
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    header,
+    claims,
+  };
+}
+
 export { textEncoder, textDecoder };

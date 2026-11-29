@@ -2,18 +2,18 @@
 
 **The Local Execution Firewall & JIT Sudo-Gate for Autonomous Coding Agents**
 
-Integrity Platform 2.0 is a Fortune-500 execution governance control plane and zero-dependency endpoint daemon designed for autonomous coding agents (`Claude Code`, `Cursor`, `Codex`, `Gemini`, `Antigravity`). It enforces sub-2ms local command policy, single-use Just-In-Time (JIT) cryptographic GO-Tokens, git-index bound Evidence-Gates, and linearizable asymmetric Ed25519 Witness notarization with offline third-party auditability.
+Integrity Platform 2.0 is a linearizable execution governance control plane and zero-dependency endpoint daemon designed for autonomous coding agents (`Claude Code`, `Cursor`, `Codex`, `Gemini`, `Antigravity`). It enforces sub-2ms local command policy, single-use Ed25519 Just-In-Time (JIT) cryptographic GO-Tokens, git-index bound Evidence-Gates, and linearizable asymmetric Ed25519 Witness notarization with offline third-party auditability.
 
 ## Repository Layout
 
 ```text
 integrity-platform/
 ├── control-plane/                # Cloudflare Workers + SQLite Durable Objects + Ed25519 JWKS
-│   ├── wrangler.toml             # Production TenantDO SQLite migration + R2 WORM archive
+│   ├── wrangler.toml             # Production TenantDO SQLite migration + R2 archive binding
 │   ├── src/
-│   │   ├── crypto.mjs            # Native Web Crypto Ed25519 keyring, JWKS export, canonical JSON, SHA-256
+│   │   ├── crypto.mjs            # Native Web Crypto Ed25519 keyring, JWKS export, GO-Token JWS, SHA-256
 │   │   ├── tenant_do.mjs         # Linearizable per-tenant SQLite Durable Object (DO + node:sqlite adapter)
-│   │   └── worker.mjs            # Edge HTTP v2 router, security headers, per-IP/tenant rate limiting
+│   │   └── worker.mjs            # Edge HTTP v2 router, security headers, allowlisted CORS, rate limiting
 │   ├── cli/
 │   │   └── integrity-verify.mjs  # Zero-dependency offline third-party auditor CLI
 │   └── tests/
@@ -24,17 +24,26 @@ integrity-platform/
 │       └── enterprise.integrity.yaml
 ├── daemon-go/                    # Go 1.23 Single-Binary Endpoint Architecture (0 external deps)
 │   ├── cmd/integrity/            # Thin <2ms CLI & IDE hook shim (claude|cursor|codex|gemini|antigravity)
-│   ├── cmd/integrityd/           # Privileged endpoint daemon (root/SYSTEM): policy, cloud sync, IPC, cache
+│   ├── cmd/integrityd/           # Endpoint daemon: policy, GO-Token verifier, cloud sync, IPC, cache
 │   └── internal/
-│       ├── ipc/                  # Unix Domain Socket / Windows Named Pipe IPC transport
+│       ├── ipc/                  # Unix Domain Socket (Linux/macOS) + authenticated-loopback (Windows) IPC
+│       ├── gotoken/              # Offline Ed25519 JWS GO-Token verification & remote nonce consumption
 │       ├── policy/               # Unified policy engine & canonical secret redaction
-│       └── evidence/             # Sub-millisecond .git/index + HEAD SHA-256 evidence digest cache
+│       ├── evidence/             # Sub-millisecond .git/index + HEAD SHA-256 evidence digest cache
+│       └── shipper/              # Background heartbeat, Witness, and event shippers
 ├── .github/workflows/ci.yml      # Node 24 stress suite + Go 1.23 race tests + static cross-platform builds
-├── ARCHITECTURE.md               # Deep architectural comparison (v1.3 KV vs Platform 2.0) & threat model
+├── ARCHITECTURE.md               # Evolution from v1.3 KV Prototype to Platform 2.0 ACID Architecture
 └── README.md
 ```
 
-## Verified Stress & Security Benchmarks (Node 24 `node:sqlite` + Web Crypto `Ed25519`)
+## Implementation Status
+
+| Status | Capabilities |
+| :--- | :--- |
+| **Implemented & Verified Today** | Per-tenant SQLite Durable Objects (`TenantDO`); per-tenant plan quotas & billing provisioning (`POST /api/v2/billing/provision`); tenant overview (`GET /api/v2/overview`) & allowlisted CORS; Ed25519 JWKS Witness (`/.well-known/jwks.json`) & offline verifier CLI (`integrity-verify.mjs`); optimistic CAS Killswitch with tighten-only agent semantics & zero vendor backdoor; Ed25519 JIT GO-Token issuance (`POST /api/v2/go/issue`) + persistent single-use nonce guard (`POST /api/v2/go/verify-nonce`); streaming OCSF v1.3 NDJSON audit export; Go 1.23 endpoint daemon (`integrityd` / `integrity`) with Unix Domain Socket (Linux/macOS) + `authenticated-loopback` (Windows) IPC, unified policy/redaction engine, `.git/index` evidence cache, and background shippers. |
+| **Planned Roadmap** | OS-level process ancestry & sandbox enforcement (Linux eBPF/LSM, Windows AppContainer); native Windows Named Pipe IPC with SDDL/DACL security descriptors (replacing `authenticated-loopback`); enterprise IdP OIDC/WebAuthn JWT verification for interactive `tenant_owner` ceremonies; automated Cloudflare R2 Object Lock WORM retention policies. |
+
+## Verified Stress & Security Suite (Node 24 `node:sqlite` + Web Crypto `Ed25519`)
 
 Run the full control-plane verification suite locally with zero external packages:
 
@@ -42,15 +51,17 @@ Run the full control-plane verification suite locally with zero external package
 node --test control-plane/tests/test_tenant_do.mjs
 ```
 
-| Test Scenario | Guarantee Proven | Observed Result (Node v24.18.0) |
-| :--- | :--- | :--- |
-| **500 concurrent host heartbeats** | Zero lost updates under concurrency | **500/500 persisted (0% loss)** in ~47 ms |
-| **20 concurrent Pro-plan hosts (`maxHosts=3`)** | Zero TOCTOU quota bypass | **Strictly 3 accepted, 17 rejected (`403`)** in ~2.4 ms |
-| **50 concurrent Witness notarizations (same host)** | Strictly monotonic `seq 1..50`, unbroken hash chain, 0 forks | **50/50 monotonic, 0 forks, offline JWKS PASS** in ~21 ms |
-| **Ed25519 JWKS rotation + offline CLI verify** | Asymmetric zero-shared-secret auditability | **Valid rotated chain PASS; 1-byte tamper FAIL (exit 1)** |
-| **Persistent JIT GO-Token nonce replay guard** | Survives Durable Object eviction/cold restart | **1st use `200`, 2nd use `409 NONCE_REPLAY_DETECTED`** |
-| **Tighten-only Killswitch CAS + zero vendor backdoor** | Optimistic `version` CAS, zero vendor god-mode override | **Vendor override `403`, agent loosen `403`, owner loosen `200`** |
-| **SIEM OCSF NDJSON audit export** | Streaming export with zero 100-item ring truncation | **526 OCSF v1.3 events streamed (0 truncation)** |
+| Test Scenario | Guarantee Proven |
+| :--- | :--- |
+| **500 concurrent host heartbeats** | 500/500 persisted (0% loss) via atomic SQLite `transactionSync` |
+| **20 concurrent Pro-plan hosts (`maxHosts=3`)** | Strictly 3 accepted, 17 rejected (`403 HOST_QUOTA_EXCEEDED`), 0 TOCTOU bypass |
+| **50 concurrent Witness notarizations (same host)** | Strictly monotonic `seq 1..50`, unbroken hash chain, 0 forks, offline JWKS PASS |
+| **Ed25519 JWKS rotation + offline CLI verify** | Valid rotated chain PASS; 1-byte tamper FAIL (exit 1) |
+| **Persistent JIT GO-Token nonce replay guard** | Survives Durable Object eviction/restart: 1st use `200`, 2nd use `409 NONCE_REPLAY_DETECTED` |
+| **JIT GO-Token issuance + offline Ed25519 verify + nonce replay** | `POST /api/v2/go/issue` mints `IGOT+jwt` verifiable offline via `/.well-known/jwks.json`; `verify-nonce` 1st `200` / 2nd `409` |
+| **Per-tenant billing plan quota override & suspension** | `POST /api/v2/billing/provision` enforces `max_hosts=2` over global `DEFAULT_MAX_HOSTS=25` and blocks new hosts with `403 TENANT_SUSPENDED` when suspended |
+| **Tenant overview + strict allowlisted CORS** | `GET /api/v2/overview` returns tenant posture; `OPTIONS` preflight allows `https://integrity.subnet.zp.ua` and `http://localhost:*` while rejecting unallowlisted origins (`403`) |
+| **Tighten-only Killswitch CAS + zero vendor backdoor** | Vendor override `403`, agent loosen `403`, verified owner loosen `200`, 520+ OCSF NDJSON audit events streamed without truncation |
 
 ## Offline Third-Party Witness Verification
 
@@ -73,11 +84,11 @@ node control-plane/cli/integrity-verify.mjs \
 
 ```bash
 cd daemon-go
-go test -race ./...
+go test -v ./...
 go build -o bin/integrityd ./cmd/integrityd
 go build -o bin/integrity ./cmd/integrity
 
-# Start privileged endpoint daemon
+# Start endpoint daemon (Unix Domain Socket on Linux/macOS; authenticated-loopback on Windows)
 ./bin/integrityd --tenant tenant-acme-prod
 
 # Thin <2ms IDE PreToolUse hook shim
@@ -87,6 +98,6 @@ echo '{"command":"terraform apply plan.out"}' | ./bin/integrity hook --format cl
 ./bin/integrity panic --reason "suspicious_exfiltration_detected"
 ```
 
-## Architecture & Security Deep Dive
+## Architecture & Evolution Deep Dive
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the complete comparison between the v1.3 KV prototype and Platform 2.0, including linearizability proofs, threat model, zero-vendor-backdoor invariants, and WORM compliance design.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the **Evolution from v1.3 KV Prototype to Platform 2.0 ACID Architecture**, implementation status matrix, linearizability guarantees, zero-vendor-backdoor invariants, and complete v2 API surface.

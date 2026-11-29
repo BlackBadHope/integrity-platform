@@ -1,17 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/evidence"
+	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/gotoken"
+	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/hooks"
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/ipc"
 )
 
@@ -36,6 +40,10 @@ func main() {
 		exitCode = runPanic(args)
 	case "evidence":
 		exitCode = runEvidence(args)
+	case "install-hooks":
+		exitCode = runInstallHooks(args)
+	case "go-mint":
+		exitCode = runGoMint(args)
 	case "version", "--version", "-v":
 		fmt.Printf("integrity %s (thin IPC shim)\n", version)
 		exitCode = 0
@@ -54,7 +62,9 @@ Usage:
   integrity hook --format claude|cursor|codex|gemini|antigravity [--ipc <addr>] [--command <cmd>]
   integrity status [--ipc <addr>]
   integrity panic [--reason <reason>] [--mode READ_ONLY|LOCKDOWN|KILL] [--ipc <addr>]
-  integrity evidence [--check <name>] [--ipc <addr>] -- <command...>`)
+  integrity evidence [--check <name>] [--ipc <addr>] -- <command...>
+  integrity install-hooks [--claude] [--cursor] [--codex] [--gemini] [--antigravity] [--all] [--home <dir>]
+  integrity go-mint --control-plane <url> --tenant <id> --token <bearer> --category <cat> [--command <cmd>] [--ttl 300]`)
 }
 
 type hookInput struct {
@@ -313,4 +323,158 @@ func runEvidence(args []string) int {
 			*checkName, exitCode, digest[:12], resp.Mode)
 	}
 	return exitCode
+}
+
+func runInstallHooks(args []string) int {
+	fs := flag.NewFlagSet("install-hooks", flag.ContinueOnError)
+	claudeFlag := fs.Bool("claude", false, "install Claude Code PreToolUse hook (~/.claude/settings.json)")
+	cursorFlag := fs.Bool("cursor", false, "install Cursor beforeShellExecution hook (~/.cursor/hooks.json)")
+	codexFlag := fs.Bool("codex", false, "install Codex PreToolUse hook (~/.codex/hooks.json)")
+	geminiFlag := fs.Bool("gemini", false, "install Gemini CLI PreToolUse hook (~/.gemini/settings.json)")
+	antigravityFlag := fs.Bool("antigravity", false, "install Antigravity PreToolUse hook (~/.antigravity/hooks.json)")
+	allFlag := fs.Bool("all", false, "install hooks for all supported IDE/agent vendors")
+	homeDir := fs.String("home", "", "override home directory (useful for hermetic testing)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	results, err := hooks.Install(hooks.Options{
+		HomeDir:     *homeDir,
+		Claude:      *claudeFlag,
+		Cursor:      *cursorFlag,
+		Codex:       *codexFlag,
+		Gemini:      *geminiFlag,
+		Antigravity: *antigravityFlag,
+		All:         *allFlag,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "install-hooks failed: %v\n", err)
+		return 2
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]any{
+		"ok":      true,
+		"results": results,
+	})
+	return 0
+}
+
+type goMintConfig struct {
+	ControlPlane string
+	TenantID     string
+	BearerToken  string
+	Category     string
+	Command      string
+	TTLSeconds   int
+}
+
+func runGoMint(args []string) int {
+	defaultToken := strings.TrimSpace(os.Getenv("INTEGRITY_OPERATOR_TOKEN"))
+	if defaultToken == "" {
+		defaultToken = strings.TrimSpace(os.Getenv("INTEGRITY_DAEMON_TOKEN"))
+	}
+	defaultTenant := strings.TrimSpace(os.Getenv("INTEGRITY_TENANT_ID"))
+	if defaultTenant == "" {
+		defaultTenant = "tenant-acme-prod"
+	}
+
+	fs := flag.NewFlagSet("go-mint", flag.ContinueOnError)
+	controlPlane := fs.String("control-plane", os.Getenv("INTEGRITY_CONTROL_PLANE_URL"), "control-plane base URL")
+	tenantID := fs.String("tenant", defaultTenant, "tenant identifier (X-Integrity-Tenant)")
+	token := fs.String("token", defaultToken, "operator or tenant_owner bearer token")
+	category := fs.String("category", "", "privileged action category (ssh|deploy|terraform|db_write|release|secrets)")
+	command := fs.String("command", "", "optional exact command to bind via command_sha256")
+	ttl := fs.Int("ttl", 300, "GO-Token TTL in seconds (default 300)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rawResp, err := mintGoToken(ctx, &http.Client{Timeout: 8 * time.Second}, goMintConfig{
+		ControlPlane: *controlPlane,
+		TenantID:     *tenantID,
+		BearerToken:  *token,
+		Category:     *category,
+		Command:      *command,
+		TTLSeconds:   *ttl,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "go-mint failed: %v\n", err)
+		return 1
+	}
+
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, rawResp, "", "  "); err != nil {
+		fmt.Fprintf(os.Stderr, "go-mint invalid JSON response: %v\n", err)
+		return 1
+	}
+	pretty.WriteByte('\n')
+	_, _ = os.Stdout.Write(pretty.Bytes())
+	return 0
+}
+
+func mintGoToken(ctx context.Context, client *http.Client, cfg goMintConfig) ([]byte, error) {
+	cp := strings.TrimRight(strings.TrimSpace(cfg.ControlPlane), "/")
+	if cp == "" {
+		return nil, fmt.Errorf("--control-plane (or INTEGRITY_CONTROL_PLANE_URL) is required")
+	}
+	tok := strings.TrimSpace(cfg.BearerToken)
+	if tok == "" {
+		return nil, fmt.Errorf("--token (or INTEGRITY_OPERATOR_TOKEN) is required")
+	}
+	cat := strings.TrimSpace(cfg.Category)
+	if cat == "" {
+		return nil, fmt.Errorf("--category is required")
+	}
+	if cfg.TTLSeconds < 30 || cfg.TTLSeconds > 3600 {
+		return nil, fmt.Errorf("--ttl must be between 30 and 3600 seconds (got %d)", cfg.TTLSeconds)
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+
+	payload := map[string]any{
+		"category":    cat,
+		"ttl_seconds": cfg.TTLSeconds,
+	}
+	if strings.TrimSpace(cfg.Command) != "" {
+		payload["command_sha256"] = gotoken.CommandSHA256(cfg.Command)
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cp+"/api/v2/go/issue", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if tenant := strings.TrimSpace(cfg.TenantID); tenant != "" {
+		req.Header.Set("X-Integrity-Tenant", tenant)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST /api/v2/go/issue failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("control plane returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("control plane returned non-JSON response")
+	}
+	return raw, nil
 }

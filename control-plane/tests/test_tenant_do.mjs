@@ -20,6 +20,7 @@ import {
   GENESIS_PREV_SHA256,
   WitnessKeyRing,
   sha256Hex,
+  verifyGoTokenOffline,
   verifyWitnessReceiptOffline,
 } from "../src/crypto.mjs";
 import {
@@ -734,6 +735,389 @@ test("9. One-time POST /api/v2/tenants/bootstrap mints 1st tenant_owner once, pe
   assert.equal(wResp.status, 201);
   const receipt = await wResp.json();
   assert.equal(receipt.tenant_id, "tenant-staging-demo");
+
+  db.close();
+});
+
+// -----------------------------------------------------------------------------
+// 10. POST /api/v2/go/issue -> Offline Ed25519 JWKS Verify -> verify-nonce 200 / 409
+// -----------------------------------------------------------------------------
+test("10. POST /api/v2/go/issue mints Ed25519 IGOT+jwt verified offline via JWKS and consumed once (200 -> 409)", async () => {
+  const { tenantDo, keyRing, db } = await createTestTenant({ tenantId: "tenant-go-prod", defaultMaxHosts: 10 });
+  const operatorKey = await tenantDo.createSubkey({
+    label: "sre-go-issuer",
+    role: "operator",
+    scopes: ["go:issue", "go:verify"],
+  });
+  const daemonKey = await tenantDo.createSubkey({
+    label: "endpoint-daemon",
+    role: "daemon",
+    scopes: ["go:verify"],
+  });
+
+  const env = {
+    keyRing,
+    DEFAULT_MAX_HOSTS: "10",
+    RATE_LIMIT_CAPACITY: "100",
+    RATE_LIMIT_REFILL_PER_SEC: "50",
+    resolveTenantStub: () => tenantDo,
+  };
+
+  const cmdHash = await sha256Hex("terraform apply plan.out");
+
+  // Daemon MUST NOT be allowed to issue GO-Tokens (403 FORBIDDEN)
+  const daemonDenied = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/go/issue", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemonKey.token}`,
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-go-prod",
+      },
+      body: JSON.stringify({ category: "terraform", command_sha256: cmdHash }),
+    }),
+    env,
+  );
+  assert.equal(daemonDenied.status, 403);
+
+  // Operator issues JIT GO-Token with out-of-range ttl_seconds=9999 -> clamped to 900s
+  const issueResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/go/issue", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${operatorKey.token}`,
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-go-prod",
+      },
+      body: JSON.stringify({
+        category: "terraform",
+        command_sha256: cmdHash,
+        ttl_seconds: 9999,
+        issued_to: "agent-codex-prod",
+      }),
+    }),
+    env,
+  );
+  assert.equal(issueResp.status, 201);
+  const issued = await issueResp.json();
+  assert.equal(issued.ok, true);
+  assert.equal(issued.ttl_seconds, 900);
+  assert.equal(issued.tenant_id, "tenant-go-prod");
+  assert.ok(issued.nonce.startsWith("go_nonce_") && issued.nonce.length === 9 + 32);
+  assert.equal(issued.token.split(".").length, 3);
+
+  // Fetch public JWKS and verify the compact EdDSA JWS completely offline
+  const jwksResp = await handleRequest(new Request("https://api.integrity.dev/.well-known/jwks.json"), env);
+  assert.equal(jwksResp.status, 200);
+  const jwks = await jwksResp.json();
+
+  const verified = await verifyGoTokenOffline(issued.token, jwks, {
+    expectedTenantId: "tenant-go-prod",
+    expectedCategory: "terraform",
+    expectedCommandSha256: cmdHash,
+  });
+  assert.equal(verified.valid, true, `Offline GO-Token verify failed: ${verified.errors.join("; ")}`);
+  assert.deepEqual(verified.header, { alg: "EdDSA", typ: "IGOT+jwt", kid: issued.kid });
+  assert.equal(verified.claims.tenant_id, "tenant-go-prod");
+  assert.equal(verified.claims.nonce, issued.nonce);
+  assert.equal(verified.claims.category, "terraform");
+  assert.equal(verified.claims.command_sha256, cmdHash);
+  assert.equal(verified.claims.issued_to, "agent-codex-prod");
+  assert.equal(verified.claims.exp - verified.claims.iat, 900);
+
+  // Tampering 1 char in payload must fail offline Ed25519 signature verification
+  const parts = issued.token.split(".");
+  const tamperedPayload = parts[1].slice(0, -1) + (parts[1].at(-1) === "A" ? "B" : "A");
+  const tamperedVerify = await verifyGoTokenOffline(`${parts[0]}.${tamperedPayload}.${parts[2]}`, jwks);
+  assert.equal(tamperedVerify.valid, false);
+
+  // 1st POST /api/v2/go/verify-nonce -> 200 OK
+  const consumeReqBody = JSON.stringify({
+    nonce: verified.claims.nonce,
+    expiresAt: new Date(verified.claims.exp * 1000).toISOString(),
+    issuedTo: verified.claims.issued_to,
+    scope: verified.claims.category,
+  });
+  const firstVerify = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/go/verify-nonce", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemonKey.token}`,
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-go-prod",
+      },
+      body: consumeReqBody,
+    }),
+    env,
+  );
+  assert.equal(firstVerify.status, 200);
+  const firstBody = await firstVerify.json();
+  assert.equal(firstBody.ok, true);
+  assert.equal(firstBody.consumed, true);
+
+  // 2nd POST /api/v2/go/verify-nonce -> 409 NONCE_REPLAY_DETECTED
+  const secondVerify = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/go/verify-nonce", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemonKey.token}`,
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-go-prod",
+      },
+      body: consumeReqBody,
+    }),
+    env,
+  );
+  assert.equal(secondVerify.status, 409);
+  assert.equal((await secondVerify.json()).error, "NONCE_REPLAY_DETECTED");
+
+  // Verify OCSF audit log recorded `go_token.issue` with operator actor
+  const ndjson = await tenantDo.exportAuditNdjson();
+  const auditEvents = ndjson.trim().split("\n").map((l) => JSON.parse(l));
+  const issueAudit = auditEvents.find((e) => e.activity_name === "go_token.issue");
+  assert.ok(issueAudit, "Expected go_token.issue OCSF audit event");
+  assert.equal(issueAudit.actor.type, "operator");
+  assert.equal(issueAudit.actor.uid, operatorKey.key_id);
+
+  // Fail-closed 503 when signing key is unavailable
+  const noKey = await createTestTenant({ withoutSigningKey: true, tenantId: "tenant-nokey" });
+  await assert.rejects(
+    () => noKey.tenantDo.issueGoToken({ category: "deploy", ttl_seconds: 10 }),
+    (err) => err instanceof DomainError && err.status === 503 && err.code === "SIGNING_KEY_UNAVAILABLE",
+  );
+  noKey.db.close();
+  db.close();
+});
+
+// -----------------------------------------------------------------------------
+// 11. Per-Tenant Plan Quota Provisioning & Suspension Override (max_hosts=2 vs DEFAULT_MAX_HOSTS=25)
+// -----------------------------------------------------------------------------
+test("11. POST /api/v2/billing/provision enforces per-tenant max_hosts=2 over DEFAULT_MAX_HOSTS=25 and blocks suspended tenants", async () => {
+  const { tenantDo, keyRing, db } = await createTestTenant({ tenantId: "tenant-billing-pro", defaultMaxHosts: 25 });
+  const daemonKey = await tenantDo.createSubkey({
+    label: "fleet-daemon",
+    role: "daemon",
+    scopes: ["hosts:heartbeat", "hosts:read"],
+  });
+
+  const env = {
+    keyRing,
+    DEFAULT_MAX_HOSTS: "25",
+    TENANT_BOOTSTRAP_SECRET: "boot_fallback_secret_9876543210",
+    BILLING_BRIDGE_SECRET: "billing_bridge_secret_1234567890",
+    RATE_LIMIT_CAPACITY: "100",
+    RATE_LIMIT_REFILL_PER_SEC: "50",
+    resolveTenantStub: () => tenantDo,
+  };
+
+  // Wrong secret -> 401
+  const badAuth = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/billing/provision", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-billing-pro",
+        "X-Bootstrap-Secret": "wrong-secret",
+      },
+      body: JSON.stringify({ plan_tier: "pro", max_hosts: 2 }),
+    }),
+    env,
+  );
+  assert.equal(badAuth.status, 401);
+
+  // Valid provision via BILLING_BRIDGE_SECRET -> sets max_hosts=2 (overrides global DEFAULT_MAX_HOSTS=25)
+  const provResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/billing/provision", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-billing-pro",
+        "X-Bootstrap-Secret": "billing_bridge_secret_1234567890",
+      },
+      body: JSON.stringify({
+        plan_tier: "pro",
+        max_hosts: 2,
+        subscription_id: "sub_creem_001",
+        reason: "creem.subscription.active",
+      }),
+    }),
+    env,
+  );
+  assert.equal(provResp.status, 200);
+  const provBody = await provResp.json();
+  assert.equal(provBody.plan_tier, "pro");
+  assert.equal(provBody.max_hosts, 2);
+  assert.equal(provBody.subscription_id, "sub_creem_001");
+
+  const hbHeaders = {
+    Authorization: `Bearer ${daemonKey.token}`,
+    "Content-Type": "application/json",
+    "X-Integrity-Tenant": "tenant-billing-pro",
+  };
+
+  // Host 1 & Host 2 accepted (201)
+  for (const idx of [1, 2]) {
+    const r = await handleRequest(
+      new Request("https://api.integrity.dev/api/v2/hosts/heartbeat", {
+        method: "POST",
+        headers: hbHeaders,
+        body: JSON.stringify({ host_id: `pro-node-${idx}`, hostname: `pro-${idx}`, os: "linux", arch: "amd64" }),
+      }),
+      env,
+    );
+    assert.equal(r.status, 201, `Host ${idx} should be accepted under max_hosts=2`);
+    const hbData = await r.json();
+    assert.equal(hbData.max_hosts, 2);
+  }
+
+  // Host 3 strictly rejected with 403 HOST_QUOTA_EXCEEDED even though global DEFAULT_MAX_HOSTS=25
+  const thirdHost = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/hosts/heartbeat", {
+      method: "POST",
+      headers: hbHeaders,
+      body: JSON.stringify({ host_id: "pro-node-3", hostname: "pro-3", os: "linux", arch: "amd64" }),
+    }),
+    env,
+  );
+  assert.equal(thirdHost.status, 403);
+  assert.equal((await thirdHost.json()).error, "HOST_QUOTA_EXCEEDED");
+
+  // Suspend tenant via TENANT_BOOTSTRAP_SECRET fallback -> new host rejected with 403 TENANT_SUSPENDED
+  const suspResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/billing/provision", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-billing-pro",
+        "X-Bootstrap-Secret": "boot_fallback_secret_9876543210",
+      },
+      body: JSON.stringify({
+        plan_tier: "suspended",
+        max_hosts: 0,
+        subscription_id: "sub_creem_001",
+        reason: "creem.subscription.canceled",
+      }),
+    }),
+    env,
+  );
+  assert.equal(suspResp.status, 200);
+
+  const suspendedNewHost = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/hosts/heartbeat", {
+      method: "POST",
+      headers: hbHeaders,
+      body: JSON.stringify({ host_id: "pro-node-4", hostname: "pro-4", os: "linux", arch: "amd64" }),
+    }),
+    env,
+  );
+  assert.equal(suspendedNewHost.status, 403);
+  assert.equal((await suspendedNewHost.json()).error, "TENANT_SUSPENDED");
+
+  db.close();
+});
+
+// -----------------------------------------------------------------------------
+// 12. GET /api/v2/overview + Strict Allowlisted CORS Preflight
+// -----------------------------------------------------------------------------
+test("12. GET /api/v2/overview returns tenant dashboard state and enforces allowlisted CORS preflight", async () => {
+  const { tenantDo, keyRing, db } = await createTestTenant({ tenantId: "tenant-dash-01", defaultMaxHosts: 10 });
+  const auditorKey = await tenantDo.createSubkey({
+    label: "dashboard-viewer",
+    role: "auditor",
+    scopes: ["overview:read"],
+  });
+  const daemonKey = await tenantDo.createSubkey({
+    label: "node-daemon",
+    role: "daemon",
+    scopes: ["hosts:read"],
+  });
+
+  tenantDo.provisionPlan({ plan_tier: "team", max_hosts: 15, subscription_id: "sub_team_99" });
+  tenantDo.upsertHost({ host_id: "bkmz-win-1", hostname: "bkmz", os: "windows", arch: "amd64" });
+  await tenantDo.notarizeWitness({ host_id: "bkmz-win-1", event_sha256: await sha256Hex("overview-witness-1") });
+
+  const env = {
+    keyRing,
+    DEFAULT_MAX_HOSTS: "10",
+    RATE_LIMIT_CAPACITY: "100",
+    RATE_LIMIT_REFILL_PER_SEC: "50",
+    resolveTenantStub: () => tenantDo,
+  };
+
+  // CORS preflight for production dashboard origin https://integrity.subnet.zp.ua -> 204 + allowlisted header
+  const preflightProd = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/overview", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://integrity.subnet.zp.ua",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization, X-Integrity-Tenant",
+      },
+    }),
+    env,
+  );
+  assert.equal(preflightProd.status, 204);
+  assert.equal(preflightProd.headers.get("Access-Control-Allow-Origin"), "https://integrity.subnet.zp.ua");
+  assert.match(preflightProd.headers.get("Access-Control-Allow-Methods") || "", /GET/);
+  assert.equal(preflightProd.headers.get("Vary"), "Origin");
+
+  // CORS preflight for http://localhost:5173 -> 204 + allowlisted header
+  const preflightLocal = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/overview", {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:5173" },
+    }),
+    env,
+  );
+  assert.equal(preflightLocal.status, 204);
+  assert.equal(preflightLocal.headers.get("Access-Control-Allow-Origin"), "http://localhost:5173");
+
+  // CORS preflight for untrusted origin -> 403 CORS_ORIGIN_FORBIDDEN and NO ACAO header
+  const preflightEvil = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/overview", {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example.com" },
+    }),
+    env,
+  );
+  assert.equal(preflightEvil.status, 403);
+  assert.equal(preflightEvil.headers.get("Access-Control-Allow-Origin"), null);
+
+  // Daemon role is forbidden on GET /api/v2/overview
+  const daemonOverview = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/overview", {
+      headers: {
+        Authorization: `Bearer ${daemonKey.token}`,
+        "X-Integrity-Tenant": "tenant-dash-01",
+      },
+    }),
+    env,
+  );
+  assert.equal(daemonOverview.status, 403);
+
+  // Auditor with overview:read fetches GET /api/v2/overview with production Origin header
+  const overviewResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/overview", {
+      headers: {
+        Authorization: `Bearer ${auditorKey.token}`,
+        "X-Integrity-Tenant": "tenant-dash-01",
+        Origin: "https://integrity.subnet.zp.ua",
+      },
+    }),
+    env,
+  );
+  assert.equal(overviewResp.status, 200);
+  assert.equal(overviewResp.headers.get("Access-Control-Allow-Origin"), "https://integrity.subnet.zp.ua");
+  const overview = await overviewResp.json();
+  assert.equal(overview.tenant_id, "tenant-dash-01");
+  assert.equal(overview.plan.plan_tier, "team");
+  assert.equal(overview.plan.max_hosts, 15);
+  assert.equal(overview.killswitch.mode, "OPEN");
+  assert.equal(overview.host_count, 1);
+  assert.equal(overview.hosts.length, 1);
+  assert.equal(overview.hosts[0].host_id, "bkmz-win-1");
+  assert.equal(overview.recent_witness.length, 1);
+  assert.ok(overview.recent_audit.length >= 3);
 
   db.close();
 });

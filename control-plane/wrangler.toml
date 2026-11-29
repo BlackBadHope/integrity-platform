@@ -36,6 +36,7 @@ JWKS_CACHE_MAX_AGE = "300"
 # Secrets (provisioned via `wrangler secret put`, NEVER stored in repo):
 # - WITNESS_KEYRING_JSON    : JSON array of Ed25519 JWK private keys with `kid` and `status` ("active"|"retired")
 # - TENANT_BOOTSTRAP_SECRET : One-time first-boot provisioning secret (permanently closed per tenant once 1st key exists)
+# - BILLING_BRIDGE_SECRET   : Optional dedicated secret for POST /api/v2/billing/provision (falls back to TENANT_BOOTSTRAP_SECRET)
 # - OIDC_ISSUER_JWKS_URL    : Enterprise IdP JWKS URL for tenant_owner OIDC/WebAuthn session assertions
 # Note: There is NO global vendor god-mode secret or backdoor override key.
 

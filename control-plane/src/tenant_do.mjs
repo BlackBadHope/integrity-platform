@@ -21,6 +21,7 @@ import {
   computeReceiptSha256,
   hashToken,
   randomHex,
+  signGoToken,
   timingSafeEqualString,
 } from "./crypto.mjs";
 
@@ -32,6 +33,16 @@ export const KILLSWITCH_MODES = Object.freeze({
 });
 
 export const VALID_MODES = new Set(Object.keys(KILLSWITCH_MODES));
+
+export const PLAN_TIER_DEFAULTS = Object.freeze({
+  free: 3,
+  pro: 10,
+  team: 25,
+  enterprise: 500,
+  suspended: 0,
+});
+
+export const VALID_PLAN_TIERS = new Set(Object.keys(PLAN_TIER_DEFAULTS));
 
 /**
  * Forbidden vendor backdoor / god-mode actor roles.
@@ -264,6 +275,14 @@ const SCHEMA_STATEMENTS = [
     tenant_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS tenant_plan (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    plan_tier TEXT NOT NULL,
+    max_hosts INTEGER NOT NULL,
+    subscription_id TEXT,
+    reason TEXT,
+    updated_at TEXT NOT NULL
+  )`,
 ];
 
 /**
@@ -403,6 +422,9 @@ export class TenantDO {
 
   /**
    * Atomically register or update a host heartbeat while strictly enforcing `maxHosts`.
+   * If a per-tenant plan row exists in SQLite (`tenant_plan`), its `max_hosts` overrides
+   * the global `DEFAULT_MAX_HOSTS` fallback, and `plan_tier === "suspended"` rejects new
+   * hosts with `403 TENANT_SUSPENDED`.
    *
    * @param {object} host
    * @param {number} [maxHosts]
@@ -429,6 +451,12 @@ export class TenantDO {
     const now = new Date().toISOString();
 
     return this.storage.transactionSync(() => {
+      const planRows = this.sql
+        .exec("SELECT plan_tier, max_hosts FROM tenant_plan WHERE id = 1")
+        .toArray();
+      const effectivePlanTier = planRows.length === 1 ? String(planRows[0].plan_tier) : null;
+      const effectiveMaxHosts = planRows.length === 1 ? Number(planRows[0].max_hosts) : maxHosts;
+
       const existingRows = this.sql
         .exec("SELECT host_id, first_seen_at FROM hosts WHERE host_id = ?", hostId)
         .toArray();
@@ -463,7 +491,8 @@ export class TenantDO {
         return {
           created: false,
           total_hosts: Number(countRow.cnt),
-          max_hosts: maxHosts,
+          max_hosts: effectiveMaxHosts,
+          plan_tier: effectivePlanTier || "default",
           host: {
             host_id: hostId,
             hostname,
@@ -479,10 +508,8 @@ export class TenantDO {
         };
       }
 
-      // New host: atomically enforce plan quota inside the same SQLite transaction
-      const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM hosts").one();
-      const currentCount = Number(countRow.cnt);
-      if (currentCount >= maxHosts) {
+      // New host: reject immediately if tenant subscription is suspended
+      if (effectivePlanTier === "suspended") {
         this.recordAuditEvent({
           actorType: actor.actorType || "daemon",
           actorId: actor.actorId || hostId,
@@ -491,14 +518,42 @@ export class TenantDO {
           outcome: "denied",
           ocsfClassUid: OCSF_CLASSES.SECURITY_FINDING,
           severityId: 3,
-          details: { reason: "HOST_QUOTA_EXCEEDED", current_hosts: currentCount, max_hosts: maxHosts },
+          details: { reason: "TENANT_SUSPENDED", plan_tier: "suspended" },
+          ts: now,
+        });
+        throw new DomainError(
+          403,
+          "TENANT_SUSPENDED",
+          "Tenant subscription is suspended; new host registrations are rejected",
+          { plan_tier: "suspended" },
+        );
+      }
+
+      // New host: atomically enforce plan quota inside the same SQLite transaction
+      const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM hosts").one();
+      const currentCount = Number(countRow.cnt);
+      if (currentCount >= effectiveMaxHosts) {
+        this.recordAuditEvent({
+          actorType: actor.actorType || "daemon",
+          actorId: actor.actorId || hostId,
+          action: "host.register.rejected",
+          target: hostId,
+          outcome: "denied",
+          ocsfClassUid: OCSF_CLASSES.SECURITY_FINDING,
+          severityId: 3,
+          details: {
+            reason: "HOST_QUOTA_EXCEEDED",
+            current_hosts: currentCount,
+            max_hosts: effectiveMaxHosts,
+            plan_tier: effectivePlanTier || "default",
+          },
           ts: now,
         });
         throw new DomainError(
           403,
           "HOST_QUOTA_EXCEEDED",
-          `Tenant host quota exceeded (${currentCount}/${maxHosts})`,
-          { current_hosts: currentCount, max_hosts: maxHosts },
+          `Tenant host quota exceeded (${currentCount}/${effectiveMaxHosts})`,
+          { current_hosts: currentCount, max_hosts: effectiveMaxHosts, plan_tier: effectivePlanTier || "default" },
         );
       }
 
@@ -525,14 +580,23 @@ export class TenantDO {
         action: "host.register",
         target: hostId,
         outcome: "success",
-        details: { hostname, os, arch, daemon_version: daemonVersion, total_hosts: currentCount + 1, max_hosts: maxHosts },
+        details: {
+          hostname,
+          os,
+          arch,
+          daemon_version: daemonVersion,
+          total_hosts: currentCount + 1,
+          max_hosts: effectiveMaxHosts,
+          plan_tier: effectivePlanTier || "default",
+        },
         ts: now,
       });
 
       return {
         created: true,
         total_hosts: currentCount + 1,
-        max_hosts: maxHosts,
+        max_hosts: effectiveMaxHosts,
+        plan_tier: effectivePlanTier || "default",
         host: {
           host_id: hostId,
           hostname,
@@ -956,8 +1020,123 @@ export class TenantDO {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Persistent Single-Use JIT GO-Token Nonce Replay Guard
+  // 4. Persistent Single-Use JIT GO-Token Issuance & Nonce Replay Guard
   // ---------------------------------------------------------------------------
+
+  /**
+   * Mint a signed single-use Ed25519 JIT GO-Token (`IGOT+jwt` compact EdDSA JWS)
+   * wire-compatible with `daemon-go/internal/gotoken`.
+   *
+   * Clamps `ttl_seconds` to `30..900` seconds, generates a 32-hex-char random
+   * `go_nonce_...`, fails closed with `503 SIGNING_KEY_UNAVAILABLE` if no active
+   * Ed25519 signing key exists, and logs an OCSF `go_token.issue` audit event.
+   *
+   * @param {{
+   *   category?: string,
+   *   command_sha256?: string | null,
+   *   ttl_seconds?: number,
+   *   issued_to?: string | null,
+   * }} [params]
+   * @param {{ actorType?: string, actorId?: string }} [actor]
+   */
+  async issueGoToken(params = {}, actor = { actorType: "tenant_owner", actorId: "owner" }) {
+    const {
+      category = "*",
+      command_sha256 = null,
+      ttl_seconds = 300,
+      issued_to = null,
+    } = params || {};
+
+    if (category !== undefined && category !== null && typeof category !== "string") {
+      throw new DomainError(400, "INVALID_CATEGORY", "category must be a string");
+    }
+    const cleanCategory =
+      typeof category === "string" && category.trim().length > 0 ? category.trim() : "*";
+    if (cleanCategory.length > 64) {
+      throw new DomainError(400, "INVALID_CATEGORY", "category must be at most 64 characters");
+    }
+
+    let cleanCommandSha256 = null;
+    if (command_sha256 !== undefined && command_sha256 !== null && command_sha256 !== "") {
+      if (typeof command_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(command_sha256.trim())) {
+        throw new DomainError(400, "INVALID_COMMAND_SHA256", "command_sha256 must be a 64-char hex SHA-256 digest");
+      }
+      cleanCommandSha256 = command_sha256.trim().toLowerCase();
+    }
+
+    const parsedTtl = Number.isFinite(Number(ttl_seconds)) ? Math.floor(Number(ttl_seconds)) : 300;
+    const clampedTtl = Math.min(900, Math.max(30, parsedTtl));
+
+    const cleanIssuedTo =
+      typeof issued_to === "string" && issued_to.trim().length > 0
+        ? issued_to.trim()
+        : actor?.actorId || "unknown";
+
+    const keyRing = await this.getKeyRing();
+    if (!keyRing || !keyRing.hasActiveSigningKey()) {
+      throw new DomainError(
+        503,
+        "SIGNING_KEY_UNAVAILABLE",
+        "Witness Ed25519 signing key unavailable; refusing to issue unsigned GO-Token (fail-closed)",
+      );
+    }
+
+    const nonce = `go_nonce_${randomHex(16)}`;
+    const iat = Math.floor(Date.now() / 1000);
+    const exp = iat + clampedTtl;
+    const issuedAtIso = new Date(iat * 1000).toISOString();
+    const expiresAtIso = new Date(exp * 1000).toISOString();
+    const kid = keyRing.getActiveKid();
+
+    const claims = {
+      tenant_id: this.tenantId,
+      nonce,
+      category: cleanCategory,
+      ...(cleanCommandSha256 ? { command_sha256: cleanCommandSha256 } : {}),
+      issued_to: cleanIssuedTo,
+      iat,
+      exp,
+    };
+
+    const token = await signGoToken(keyRing, claims);
+
+    this.storage.transactionSync(() => {
+      this.recordAuditEvent({
+        actorType: actor?.actorType || "tenant_owner",
+        actorId: actor?.actorId || "owner",
+        action: "go_token.issue",
+        target: nonce.slice(0, 16) + "...",
+        outcome: "success",
+        ocsfClassUid: OCSF_CLASSES.AUTHENTICATION,
+        severityId: 2,
+        details: {
+          kid,
+          category: cleanCategory,
+          command_sha256: cleanCommandSha256,
+          issued_to: cleanIssuedTo,
+          ttl_seconds: clampedTtl,
+          expires_at: expiresAtIso,
+        },
+        ts: issuedAtIso,
+      });
+    });
+
+    return {
+      ok: true,
+      token,
+      kid,
+      tenant_id: this.tenantId,
+      nonce,
+      category: cleanCategory,
+      command_sha256: cleanCommandSha256,
+      issued_to: cleanIssuedTo,
+      ttl_seconds: clampedTtl,
+      iat,
+      exp,
+      issued_at: issuedAtIso,
+      expires_at: expiresAtIso,
+    };
+  }
 
   /**
    * Atomically consume a single-use JIT GO-Token nonce.
@@ -1391,6 +1570,192 @@ export class TenantDO {
     return out;
   }
 
+  // ---------------------------------------------------------------------------
+  // 7b. Per-Tenant Plan Quota Provisioning & Dashboard Overview
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Read the active per-tenant billing plan from SQLite, falling back to `DEFAULT_MAX_HOSTS`.
+   */
+  getPlan() {
+    const rows = this.sql
+      .exec("SELECT plan_tier, max_hosts, subscription_id, reason, updated_at FROM tenant_plan WHERE id = 1")
+      .toArray();
+    if (rows.length === 1) {
+      return {
+        configured: true,
+        plan_tier: String(rows[0].plan_tier),
+        max_hosts: Number(rows[0].max_hosts),
+        subscription_id: rows[0].subscription_id ?? null,
+        reason: rows[0].reason ?? null,
+        updated_at: rows[0].updated_at,
+      };
+    }
+    return {
+      configured: false,
+      plan_tier: "default",
+      max_hosts: Number(this.env.DEFAULT_MAX_HOSTS ?? 25),
+      subscription_id: null,
+      reason: null,
+      updated_at: null,
+    };
+  }
+
+  /**
+   * Provision or update the per-tenant subscription plan & host quota (`tenant_plan`).
+   * Overrides the global `DEFAULT_MAX_HOSTS` inside `upsertHost`.
+   *
+   * @param {{
+   *   plan_tier: "free" | "pro" | "team" | "enterprise" | "suspended",
+   *   max_hosts?: number,
+   *   subscription_id?: string | null,
+   *   reason?: string,
+   * }} params
+   * @param {{ actorType?: string, actorId?: string }} [actor]
+   */
+  provisionPlan(params = {}, actor = { actorType: "billing_bridge", actorId: "billing:webhook" }) {
+    const {
+      plan_tier,
+      max_hosts,
+      subscription_id = null,
+      reason = "billing_provision",
+    } = params || {};
+
+    const normalizedTier = String(plan_tier || "").toLowerCase().trim();
+    if (!VALID_PLAN_TIERS.has(normalizedTier)) {
+      throw new DomainError(
+        400,
+        "INVALID_PLAN_TIER",
+        `Invalid plan_tier '${plan_tier}'. Expected one of: ${[...VALID_PLAN_TIERS].join(", ")}`,
+      );
+    }
+
+    let effectiveMaxHosts;
+    if (max_hosts !== undefined && max_hosts !== null) {
+      const parsedMax = Number(max_hosts);
+      const minAllowed = normalizedTier === "suspended" ? 0 : 1;
+      if (!Number.isInteger(parsedMax) || parsedMax < minAllowed) {
+        throw new DomainError(
+          400,
+          "INVALID_MAX_HOSTS",
+          `max_hosts must be an integer >= ${minAllowed} for plan_tier '${normalizedTier}'`,
+        );
+      }
+      effectiveMaxHosts = parsedMax;
+    } else {
+      effectiveMaxHosts = PLAN_TIER_DEFAULTS[normalizedTier];
+    }
+
+    const cleanSubId =
+      typeof subscription_id === "string" && subscription_id.trim().length > 0
+        ? subscription_id.trim()
+        : null;
+    const cleanReason =
+      typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : "billing_provision";
+    const now = new Date().toISOString();
+
+    return this.storage.transactionSync(() => {
+      const prevRows = this.sql
+        .exec("SELECT plan_tier, max_hosts, subscription_id FROM tenant_plan WHERE id = 1")
+        .toArray();
+      const previous = prevRows.length === 1 ? prevRows[0] : null;
+
+      this.sql.exec(
+        `INSERT INTO tenant_plan (id, plan_tier, max_hosts, subscription_id, reason, updated_at)
+         VALUES (1, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           plan_tier = excluded.plan_tier,
+           max_hosts = excluded.max_hosts,
+           subscription_id = excluded.subscription_id,
+           reason = excluded.reason,
+           updated_at = excluded.updated_at`,
+        normalizedTier,
+        effectiveMaxHosts,
+        cleanSubId,
+        cleanReason,
+        now,
+      );
+
+      this.recordAuditEvent({
+        actorType: actor?.actorType || "billing_bridge",
+        actorId: actor?.actorId || "billing:webhook",
+        action: "billing.plan.provision",
+        target: this.tenantId,
+        outcome: "success",
+        ocsfClassUid: OCSF_CLASSES.CONFIG_CHANGE,
+        severityId: normalizedTier === "suspended" ? 4 : 2,
+        details: {
+          previous_plan_tier: previous ? previous.plan_tier : null,
+          previous_max_hosts: previous ? Number(previous.max_hosts) : null,
+          plan_tier: normalizedTier,
+          max_hosts: effectiveMaxHosts,
+          subscription_id: cleanSubId,
+          reason: cleanReason,
+        },
+        ts: now,
+      });
+
+      return {
+        ok: true,
+        tenant_id: this.tenantId,
+        plan_tier: normalizedTier,
+        max_hosts: effectiveMaxHosts,
+        subscription_id: cleanSubId,
+        reason: cleanReason,
+        updated_at: now,
+      };
+    });
+  }
+
+  /**
+   * Build a bounded dashboard overview snapshot for this tenant.
+   */
+  getOverview() {
+    const plan = this.getPlan();
+    const killswitch = this.getKillswitch();
+    const hosts = this.listHosts();
+    const recentWitness = this.sql
+      .exec(
+        `SELECT payload_json
+         FROM witness_receipts
+         ORDER BY id DESC
+         LIMIT 20`,
+      )
+      .toArray()
+      .map((row) => JSON.parse(row.payload_json));
+    const recentAudit = this.sql
+      .exec(
+        `SELECT seq, event_id, ts, actor_type, actor_id, action, target, outcome, ocsf_class_uid, severity_id, details_json
+         FROM audit_events
+         ORDER BY seq DESC
+         LIMIT 25`,
+      )
+      .toArray()
+      .map((row) => ({
+        seq: Number(row.seq),
+        event_id: row.event_id,
+        ts: row.ts,
+        actor_type: row.actor_type,
+        actor_id: row.actor_id,
+        action: row.action,
+        target: row.target,
+        outcome: row.outcome,
+        ocsf_class_uid: Number(row.ocsf_class_uid),
+        severity_id: Number(row.severity_id),
+        details: JSON.parse(row.details_json || "{}"),
+      }));
+
+    return {
+      tenant_id: this.tenantId,
+      plan,
+      killswitch,
+      host_count: hosts.length,
+      hosts,
+      recent_witness: recentWitness,
+      recent_audit: recentAudit,
+    };
+  }
+
   /**
    * Cloudflare Durable Object `fetch(request)` entry point when invoked via stub.
    * Delegates cleanly to the internal JSON RPC dispatch.
@@ -1472,9 +1837,21 @@ export class TenantDO {
         const actor = request.headers.get("X-Actor-Id") || "tenant_owner";
         return jsonResponse(200, this.revokeSubkey(keyId, actor));
       }
+      if (method === "POST" && url.pathname === "/internal/go/issue") {
+        const body = await request.json();
+        const issued = await this.issueGoToken(body, body.actor);
+        return jsonResponse(201, issued);
+      }
       if (method === "POST" && url.pathname === "/internal/go/verify-nonce") {
         const body = await request.json();
         return jsonResponse(200, this.consumeGoNonce(body));
+      }
+      if (method === "POST" && url.pathname === "/internal/billing/provision") {
+        const body = await request.json();
+        return jsonResponse(200, this.provisionPlan(body, body.actor));
+      }
+      if (method === "GET" && url.pathname === "/internal/overview") {
+        return jsonResponse(200, this.getOverview());
       }
       if (method === "GET" && url.pathname === "/internal/audit/export") {
         const sinceTs = url.searchParams.get("sinceTs") || url.searchParams.get("since");
