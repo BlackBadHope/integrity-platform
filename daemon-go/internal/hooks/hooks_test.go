@@ -123,6 +123,31 @@ func TestInstallHooksAllIdempotentAndPreservesExisting(t *testing.T) {
 		t.Fatalf("expected 2 Cursor beforeShellExecution entries (existing + integrity), got %d", len(shellList))
 	}
 
+	// Verify Gemini uses BeforeTool in ~/.gemini/settings.json and Antigravity uses ~/.gemini/config/hooks.json
+	var geminiDoc map[string]any
+	geminiRaw, err := os.ReadFile(filepath.Join(home, ".gemini", "settings.json"))
+	if err != nil {
+		t.Fatalf("read gemini settings failed: %v", err)
+	}
+	if err := json.Unmarshal(geminiRaw, &geminiDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := geminiDoc["hooks"].(map[string]any)["BeforeTool"]; !ok {
+		t.Fatalf("expected Gemini hook under BeforeTool, got %v", geminiDoc["hooks"])
+	}
+
+	var agyDoc map[string]any
+	agyRaw, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read antigravity hooks failed at .gemini/config/hooks.json: %v", err)
+	}
+	if err := json.Unmarshal(agyRaw, &agyDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := agyDoc["hooks"].(map[string]any)["PreToolUse"]; !ok {
+		t.Fatalf("expected Antigravity hook under PreToolUse, got %v", agyDoc["hooks"])
+	}
+
 	// 2. Second install with same binary MUST be idempotent (unchanged, zero duplicates)
 	res2, err := Install(Options{
 		HomeDir:    home,
