@@ -8,7 +8,7 @@
  * - Zero vendor god-mode backdoor routes or headers
  */
 
-import { WitnessKeyRing } from "./crypto.mjs";
+import { WitnessKeyRing, timingSafeEqualString } from "./crypto.mjs";
 import { DomainError, TenantDO } from "./tenant_do.mjs";
 
 export { TenantDO };
@@ -56,6 +56,12 @@ function getTenantStub(env, tenantId) {
   }
   const id = env.TENANT_DO.idFromName(tenantId);
   return env.TENANT_DO.get(id);
+}
+
+function doRequest(tenantId, path, init = {}) {
+  const headers = new Headers(init.headers || {});
+  headers.set("X-Integrity-Tenant", tenantId);
+  return new Request(`https://do.internal${path}`, { ...init, headers });
 }
 
 function extractTenantId(request) {
@@ -169,7 +175,7 @@ export async function handleRequest(request, env) {
   const capacity = Number(env.RATE_LIMIT_CAPACITY || 120);
   const refillPerSec = Number(env.RATE_LIMIT_REFILL_PER_SEC || 20);
   const rlResp = await stub.fetch(
-    new Request("https://do.internal/internal/rate-limit", {
+    doRequest(tenantId, "/internal/rate-limit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -193,13 +199,37 @@ export async function handleRequest(request, env) {
     );
   }
 
+  // 3b. Strictly one-time first-boot tenant_owner bootstrap (permanently closes once ANY key exists)
+  if (method === "POST" && path === "/api/v2/tenants/bootstrap") {
+    const expectedSecret = typeof env.TENANT_BOOTSTRAP_SECRET === "string" ? env.TENANT_BOOTSTRAP_SECRET.trim() : "";
+    if (!expectedSecret) {
+      return json(503, { error: "BOOTSTRAP_DISABLED", message: "Tenant bootstrap is not enabled on this deployment" });
+    }
+    const providedSecret = (request.headers.get("X-Bootstrap-Secret") || "").trim();
+    if (!providedSecret || !timingSafeEqualString(providedSecret, expectedSecret)) {
+      return json(401, { error: "UNAUTHORIZED", message: "Invalid bootstrap secret" });
+    }
+    if (!request.headers.get("X-Integrity-Tenant")) {
+      return json(400, { error: "TENANT_REQUIRED", message: "Explicit X-Integrity-Tenant header is required for bootstrap" });
+    }
+    const body = await request.json().catch(() => ({}));
+    const resp = await stub.fetch(
+      doRequest(tenantId, "/internal/bootstrap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label: body.label || "initial-tenant-owner" }),
+      }),
+    );
+    return withSecurityHeaders(resp);
+  }
+
   // 4. Authenticate Bearer token against TenantDO subkeys
   const rawToken = extractBearerToken(request);
   if (!rawToken) {
     return json(401, { error: "UNAUTHORIZED", message: "Missing Bearer token" });
   }
   const authResp = await stub.fetch(
-    new Request("https://do.internal/internal/auth", {
+    doRequest(tenantId, "/internal/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: rawToken }),
@@ -220,7 +250,7 @@ export async function handleRequest(request, env) {
       const body = await request.json();
       const maxHosts = Number.isInteger(env.PLAN_MAX_HOSTS) ? env.PLAN_MAX_HOSTS : defaultMaxHosts;
       const resp = await stub.fetch(
-        new Request("https://do.internal/internal/hosts/heartbeat", {
+        doRequest(tenantId, "/internal/hosts/heartbeat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -237,7 +267,7 @@ export async function handleRequest(request, env) {
     if (method === "GET" && path === "/api/v2/hosts") {
       const denied = authorize(principal, ["tenant_owner", "operator", "daemon", "auditor"], "hosts:read");
       if (denied) return denied;
-      const resp = await stub.fetch(new Request("https://do.internal/internal/hosts", { method: "GET" }));
+      const resp = await stub.fetch(doRequest(tenantId, "/internal/hosts", { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 
@@ -247,7 +277,7 @@ export async function handleRequest(request, env) {
       if (denied) return denied;
       const hostId = path.slice("/api/v2/hosts/".length);
       const resp = await stub.fetch(
-        new Request(`https://do.internal/internal/hosts/${hostId}`, {
+        doRequest(tenantId, `/internal/hosts/${hostId}`, {
           method: "DELETE",
           headers: {
             "X-Actor-Id": principal.key_id,
@@ -264,7 +294,7 @@ export async function handleRequest(request, env) {
       if (denied) return denied;
       const body = await request.json();
       const resp = await stub.fetch(
-        new Request("https://do.internal/internal/witness/notarize", {
+        doRequest(tenantId, "/internal/witness/notarize", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -280,7 +310,7 @@ export async function handleRequest(request, env) {
     if (method === "GET" && path === "/api/v2/killswitch") {
       const denied = authorize(principal, ["tenant_owner", "operator", "daemon", "agent", "auditor"], "killswitch:read");
       if (denied) return denied;
-      const resp = await stub.fetch(new Request("https://do.internal/internal/killswitch", { method: "GET" }));
+      const resp = await stub.fetch(doRequest(tenantId, "/internal/killswitch", { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 
@@ -299,7 +329,7 @@ export async function handleRequest(request, env) {
           ? body.actorRole
           : principal.role;
       const resp = await stub.fetch(
-        new Request("https://do.internal/internal/killswitch", {
+        doRequest(tenantId, "/internal/killswitch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -320,7 +350,7 @@ export async function handleRequest(request, env) {
     if (method === "GET" && path === "/api/v2/keys") {
       const denied = authorize(principal, ["tenant_owner", "auditor"], "keys:read");
       if (denied) return denied;
-      const resp = await stub.fetch(new Request("https://do.internal/internal/keys", { method: "GET" }));
+      const resp = await stub.fetch(doRequest(tenantId, "/internal/keys", { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 
@@ -330,7 +360,7 @@ export async function handleRequest(request, env) {
       if (denied) return denied;
       const body = await request.json();
       const resp = await stub.fetch(
-        new Request("https://do.internal/internal/keys", {
+        doRequest(tenantId, "/internal/keys", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...body, createdBy: principal.key_id }),
@@ -345,7 +375,7 @@ export async function handleRequest(request, env) {
       if (denied) return denied;
       const keyId = path.slice("/api/v2/keys/".length);
       const resp = await stub.fetch(
-        new Request(`https://do.internal/internal/keys/${keyId}`, {
+        doRequest(tenantId, `/internal/keys/${keyId}`, {
           method: "DELETE",
           headers: { "X-Actor-Id": principal.key_id },
         }),
@@ -359,7 +389,7 @@ export async function handleRequest(request, env) {
       if (denied) return denied;
       const body = await request.json();
       const resp = await stub.fetch(
-        new Request("https://do.internal/internal/go/verify-nonce", {
+        doRequest(tenantId, "/internal/go/verify-nonce", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -378,7 +408,7 @@ export async function handleRequest(request, env) {
       const denied = authorize(principal, ["tenant_owner", "auditor"], "audit:export");
       if (denied) return denied;
       const qs = url.search || "";
-      const resp = await stub.fetch(new Request(`https://do.internal/internal/audit/export${qs}`, { method: "GET" }));
+      const resp = await stub.fetch(doRequest(tenantId, `/internal/audit/export${qs}`, { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 

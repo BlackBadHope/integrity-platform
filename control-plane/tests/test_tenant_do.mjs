@@ -653,3 +653,87 @@ test("8. Edge Worker enforces principal.scopes, blocks auditor on all write rout
 
   db.close();
 });
+
+// -----------------------------------------------------------------------------
+// 9. Strictly One-Time First-Boot Tenant Bootstrap + Human tenant_id Binding
+// -----------------------------------------------------------------------------
+test("9. One-time POST /api/v2/tenants/bootstrap mints 1st tenant_owner once, permanently locks with 409, and binds tenant_id", async () => {
+  const { tenantDo, keyRing, db } = await createTestTenant({ tenantId: "raw-do-hex-id-0001", defaultMaxHosts: 10 });
+  const env = {
+    keyRing,
+    TENANT_BOOTSTRAP_SECRET: "boot_secret_test_only_1234567890",
+    DEFAULT_MAX_HOSTS: "10",
+    RATE_LIMIT_CAPACITY: "100",
+    RATE_LIMIT_REFILL_PER_SEC: "50",
+    resolveTenantStub: () => tenantDo,
+  };
+
+  // Wrong bootstrap secret -> 401
+  const badSecret = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/tenants/bootstrap", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-staging-demo",
+        "X-Bootstrap-Secret": "wrong-secret",
+      },
+      body: JSON.stringify({ label: "staging-ciso" }),
+    }),
+    env,
+  );
+  assert.equal(badSecret.status, 401);
+
+  // First valid bootstrap succeeds -> 201 + returns initial tenant_owner token
+  const firstBoot = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/tenants/bootstrap", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-staging-demo",
+        "X-Bootstrap-Secret": "boot_secret_test_only_1234567890",
+      },
+      body: JSON.stringify({ label: "staging-ciso" }),
+    }),
+    env,
+  );
+  assert.equal(firstBoot.status, 201);
+  const bootData = await firstBoot.json();
+  assert.equal(bootData.tenant_id, "tenant-staging-demo");
+  assert.equal(bootData.role, "tenant_owner");
+  assert.ok(bootData.token.startsWith("intg_v2_"));
+
+  // Second bootstrap attempt on the same tenant MUST permanently fail with 409 ALREADY_BOOTSTRAPPED
+  const secondBoot = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/tenants/bootstrap", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-staging-demo",
+        "X-Bootstrap-Secret": "boot_secret_test_only_1234567890",
+      },
+      body: JSON.stringify({ label: "attacker-second-owner" }),
+    }),
+    env,
+  );
+  assert.equal(secondBoot.status, 409);
+  assert.equal((await secondBoot.json()).error, "ALREADY_BOOTSTRAPPED");
+
+  // Bootstrapped owner key works immediately and signs Witness with human tenant_id
+  const wResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/witness/notarize", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bootData.token}`,
+        "Content-Type": "application/json",
+        "X-Integrity-Tenant": "tenant-staging-demo",
+      },
+      body: JSON.stringify({ host_id: "staging-node-1", event_sha256: await sha256Hex("staging-boot-evt") }),
+    }),
+    env,
+  );
+  assert.equal(wResp.status, 201);
+  const receipt = await wResp.json();
+  assert.equal(receipt.tenant_id, "tenant-staging-demo");
+
+  db.close();
+});

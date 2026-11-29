@@ -259,6 +259,11 @@ const SCHEMA_STATEMENTS = [
     refill_per_sec REAL NOT NULL,
     updated_at_ms INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS tenant_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tenant_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
 ];
 
 /**
@@ -306,7 +311,31 @@ export class TenantDO {
           new Date().toISOString(),
         );
       }
+      const metaRows = this.sql.exec("SELECT tenant_id FROM tenant_meta WHERE id = 1").toArray();
+      if (metaRows.length === 1 && metaRows[0].tenant_id) {
+        this.tenantId = String(metaRows[0].tenant_id);
+      }
     });
+  }
+
+  /**
+   * Bind the human-readable tenant identifier once (so Cloudflare DO hex IDs are
+   * never leaked into Witness receipts or SIEM OCSF exports).
+   * @param {string} tenantId
+   */
+  bindTenantId(tenantId) {
+    if (!tenantId || typeof tenantId !== "string" || !/^[a-zA-Z0-9._-]{2,64}$/.test(tenantId)) {
+      return;
+    }
+    if (this.tenantId === tenantId) return;
+    this.tenantId = tenantId;
+    this.sql.exec(
+      `INSERT INTO tenant_meta (id, tenant_id, updated_at)
+       VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET tenant_id = excluded.tenant_id, updated_at = excluded.updated_at`,
+      tenantId,
+      new Date().toISOString(),
+    );
   }
 
   /**
@@ -1012,8 +1041,61 @@ export class TenantDO {
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Subkey Lifecycle & Constant-Time Bearer Authentication
+  // 5. Subkey Lifecycle, One-Time Owner Bootstrap & Constant-Time Bearer Auth
   // ---------------------------------------------------------------------------
+
+  /**
+   * Strictly one-time first-boot provisioning of the initial `tenant_owner` key.
+   * Atomically checks `COUNT(*) FROM subkeys == 0` inside SQLite: once ANY key exists,
+   * this method permanently fails with `409 ALREADY_BOOTSTRAPPED` (zero vendor backdoor).
+   */
+  async bootstrapOwner({ label = "initial-tenant-owner", rawToken = null } = {}) {
+    const cleanLabel = typeof label === "string" && label.trim().length > 0 ? label.trim() : "initial-tenant-owner";
+    const keyId = `key_${randomHex(8)}`;
+    const token = rawToken || `intg_v2_${randomHex(24)}`;
+    const tokenHash = await hashToken(token);
+    const now = new Date().toISOString();
+
+    this.storage.transactionSync(() => {
+      const cnt = Number(this.sql.exec("SELECT COUNT(*) AS cnt FROM subkeys").one().cnt);
+      if (cnt > 0) {
+        throw new DomainError(
+          409,
+          "ALREADY_BOOTSTRAPPED",
+          "Tenant already has provisioned keys; one-time bootstrap is permanently closed",
+        );
+      }
+      this.sql.exec(
+        `INSERT INTO subkeys (key_id, label, role, token_hash, scopes_json, created_by, created_at, revoked_at, expires_at)
+         VALUES (?, ?, 'tenant_owner', ?, '["*"]', 'system:one-time-bootstrap', ?, NULL, NULL)`,
+        keyId,
+        cleanLabel,
+        tokenHash,
+        now,
+      );
+      this.recordAuditEvent({
+        actorType: "system",
+        actorId: "one-time-bootstrap",
+        action: "tenant.bootstrap_owner",
+        target: keyId,
+        outcome: "success",
+        ocsfClassUid: OCSF_CLASSES.CONFIG_CHANGE,
+        severityId: 3,
+        details: { label: cleanLabel, role: "tenant_owner", tenant_id: this.tenantId },
+        ts: now,
+      });
+    });
+
+    return {
+      tenant_id: this.tenantId,
+      key_id: keyId,
+      label: cleanLabel,
+      role: "tenant_owner",
+      scopes: ["*"],
+      created_at: now,
+      token, // Shown once
+    };
+  }
 
   /**
    * Create a scoped tenant subkey (tenant_owner, operator, daemon, agent).
@@ -1317,7 +1399,16 @@ export class TenantDO {
   async fetch(request) {
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
+    const headerTenant = request.headers.get("X-Integrity-Tenant");
+    if (headerTenant) {
+      this.bindTenantId(headerTenant);
+    }
     try {
+      if (method === "POST" && url.pathname === "/internal/bootstrap") {
+        const body = await request.json().catch(() => ({}));
+        const created = await this.bootstrapOwner(body);
+        return jsonResponse(201, created);
+      }
       if (method === "GET" && url.pathname === "/internal/health") {
         const ring = await this.getKeyRing();
         return jsonResponse(200, {
