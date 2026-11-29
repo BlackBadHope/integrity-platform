@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -236,7 +237,7 @@ func (b *Bundle) EvaluateCommand(command string, hasValidGoToken bool, hasFreshE
 
 	// 3. JIT GO-Token rule matching (ssh, deploy, terraform, db_write)
 	for _, rule := range b.JITRules {
-		if !matchesAnyPrefixOrSubstr(lowerCmd, rule.MatchCommands) {
+		if !matchesJITCommands(command, rule.MatchCommands) {
 			continue
 		}
 
@@ -343,12 +344,245 @@ func (b *Bundle) EvaluateCommand(command string, hasValidGoToken bool, hasFreshE
 	}
 }
 
-func matchesAnyPrefixOrSubstr(lowerCmd string, patterns []string) bool {
-	for _, p := range patterns {
-		lp := strings.ToLower(p)
-		if strings.HasPrefix(lowerCmd, lp) || strings.Contains(lowerCmd, " "+lp) || strings.Contains(lowerCmd, "&& "+lp) || strings.Contains(lowerCmd, "; "+lp) {
-			return true
+// NeedsGoToken reports whether executing `command` currently reaches a `require_jit_go`
+// gate (after killswitch, secret-block, deny-arg, and evidence-gate checks), so single-use
+// GO-Tokens are verified and consumed only when actually required.
+func (b *Bundle) NeedsGoToken(command string, hasFreshEvidence bool) (*JITRule, bool) {
+	if b.Killswitch != ModeOpen {
+		return nil, false
+	}
+	if _, _, secretBlocked := b.Redact(command); secretBlocked {
+		return nil, false
+	}
+	lowerCmd := strings.ToLower(strings.TrimSpace(command))
+	for i := range b.JITRules {
+		rule := &b.JITRules[i]
+		if !matchesJITCommands(command, rule.MatchCommands) {
+			continue
+		}
+		for _, denyPat := range rule.DenyArgPatterns {
+			if strings.Contains(lowerCmd, strings.ToLower(denyPat)) {
+				return nil, false
+			}
+		}
+		if rule.Action != "require_jit_go" {
+			return nil, false
+		}
+		if rule.RequireEvidenceGate && b.EvidenceGate.Enabled && !hasFreshEvidence {
+			return nil, false
+		}
+		return rule, true
+	}
+	return nil, false
+}
+
+var shellSeparatorRe = regexp.MustCompile(`(&&|\|\||[;\n\r|&()` + "`" + `]|\$\()`)
+
+var wrapperCommands = map[string]bool{
+	"sudo":    true,
+	"env":     true,
+	"command": true,
+	"exec":    true,
+	"nohup":   true,
+	"time":    true,
+	"xargs":   true,
+	"nice":    true,
+	"timeout": true,
+}
+
+var subshellExecutors = map[string]bool{
+	"sh":         true,
+	"bash":       true,
+	"zsh":        true,
+	"dash":       true,
+	"ash":        true,
+	"ksh":        true,
+	"eval":       true,
+	"pwsh":       true,
+	"powershell": true,
+	"cmd":        true,
+}
+
+// matchesJITCommands parses shell segments (handling chained operators without spaces like
+// `&&ssh`, `;ssh`, `|ssh`, command substitutions `$(ssh ...)`, full executable paths like
+// `/usr/bin/ssh` or `C:\...\ssh.exe`, wrappers like `sudo`/`env`, and `bash -c "..."`).
+func matchesJITCommands(command string, patterns []string) bool {
+	segments := extractCommandSegments(command, 0)
+	for _, seg := range segments {
+		norm := normalizeCommandSegment(seg)
+		if norm == "" {
+			continue
+		}
+		for _, p := range patterns {
+			lp := strings.TrimSpace(strings.ToLower(p))
+			if lp == "" {
+				continue
+			}
+			if norm == lp || strings.HasPrefix(norm, lp+" ") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func extractCommandSegments(command string, depth int) []string {
+	if depth > 3 || strings.TrimSpace(command) == "" {
+		return nil
+	}
+	rawParts := shellSeparatorRe.Split(command, -1)
+	out := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, trimmed)
+
+		// Inspect nested payloads inside `bash -c "..."`, `sh -c '...'`, `eval "..."`, `cmd /c "..."`
+		tokens := tokenizeShellLite(trimmed)
+		if len(tokens) >= 2 {
+			first := canonicalExeName(tokens[0])
+			if subshellExecutors[first] {
+				for _, tok := range tokens[1:] {
+					unq := unquoteLite(tok)
+					if unq != tok || first == "eval" {
+						out = append(out, extractCommandSegments(unq, depth+1)...)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func normalizeCommandSegment(seg string) string {
+	tokens := tokenizeShellLite(seg)
+	if len(tokens) == 0 {
+		return ""
+	}
+
+	i := 0
+	for i < len(tokens) {
+		tok := unquoteLite(tokens[i])
+		// Skip leading env assignments (e.g. FOO=bar)
+		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "/") {
+			eq := strings.IndexByte(tok, '=')
+			if eq > 0 && isEnvIdent(tok[:eq]) {
+				i++
+				continue
+			}
+		}
+		exe := canonicalExeName(tok)
+		if wrapperCommands[exe] {
+			i++
+			// Skip wrapper flags (and option argument for common flags like sudo -u user / env -u VAR / timeout 10)
+			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+				flagTok := tokens[i]
+				i++
+				if (exe == "sudo" && (flagTok == "-u" || flagTok == "-g" || flagTok == "-h" || flagTok == "-p")) ||
+					(exe == "env" && flagTok == "-u") ||
+					(exe == "timeout" && (flagTok == "-s" || flagTok == "-k")) {
+					if i < len(tokens) {
+						i++
+					}
+				}
+				if flagTok == "--" {
+					break
+				}
+			}
+			if exe == "timeout" && i < len(tokens) && isDurationLike(tokens[i]) {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if i >= len(tokens) {
+		return ""
+	}
+
+	normalized := make([]string, 0, len(tokens)-i)
+	normalized = append(normalized, canonicalExeName(unquoteLite(tokens[i])))
+	for _, t := range tokens[i+1:] {
+		normalized = append(normalized, strings.ToLower(unquoteLite(t)))
+	}
+	return strings.Join(normalized, " ")
+}
+
+func canonicalExeName(tok string) string {
+	t := strings.TrimSpace(tok)
+	// Handle both POSIX '/' and Windows '\' path separators regardless of host OS
+	if idx := strings.LastIndexAny(t, `/\`); idx >= 0 {
+		t = t[idx+1:]
+	} else {
+		t = filepath.Base(t)
+	}
+	t = strings.ToLower(t)
+	t = strings.TrimSuffix(t, ".exe")
+	return t
+}
+
+func tokenizeShellLite(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+func unquoteLite(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func isEnvIdent(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && i > 0) || c == '_') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isDurationLike(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || c == '.' || c == 's' || c == 'm' || c == 'h' {
+			continue
+		}
+		return false
+	}
+	return true
 }

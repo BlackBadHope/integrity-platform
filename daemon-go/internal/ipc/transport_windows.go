@@ -4,18 +4,15 @@ package ipc
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"strings"
 	"time"
 )
 
-// DefaultNamedPipe is the canonical Windows Named Pipe identifier used by the SYSTEM service.
-const DefaultNamedPipe = `\\.\pipe\integrityd-v2`
-
-// DefaultEndpoint returns the local IPC endpoint on Windows.
-// In standard-library zero-dependency mode this defaults to loopback 127.0.0.1:47219
-// (production Windows Service builds bind DefaultNamedPipe with SYSTEM/Administrators DACL).
+// DefaultEndpoint returns the local authenticated loopback IPC endpoint on Windows.
+// Every request is authenticated with a per-user/SYSTEM 256-bit shared token checked in constant time.
 func DefaultEndpoint() string {
 	if env := os.Getenv("INTEGRITYD_IPC"); env != "" {
 		return env
@@ -25,7 +22,11 @@ func DefaultEndpoint() string {
 
 // TransportName identifies the active Windows IPC mechanism.
 func TransportName() string {
-	return "windows-named-pipe-shim"
+	return "windows-loopback-token-ipc"
+}
+
+func requiresTokenAuth() bool {
+	return true
 }
 
 func normalizeWindowsAddr(addr string) string {
@@ -35,8 +36,29 @@ func normalizeWindowsAddr(addr string) string {
 	return addr
 }
 
+func resolveDialAddr(addr string) string {
+	return normalizeWindowsAddr(addr)
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 func listenLocal(addr string) (net.Listener, error) {
-	return net.Listen("tcp", normalizeWindowsAddr(addr))
+	norm := normalizeWindowsAddr(addr)
+	host, _, err := net.SplitHostPort(norm)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Windows IPC address %q: %w", norm, err)
+	}
+	if !isLoopbackHost(host) {
+		return nil, fmt.Errorf("refusing to bind Windows IPC on non-loopback host %q", host)
+	}
+	return net.Listen("tcp", norm)
 }
 
 func dialLocal(ctx context.Context, addr string) (net.Conn, error) {

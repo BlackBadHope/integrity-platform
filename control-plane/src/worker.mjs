@@ -80,6 +80,43 @@ function extractClientIp(request) {
   );
 }
 
+/**
+ * Enforce both role-based access control AND fine-grained subkey scopes (fail-closed).
+ * @param {{ role?: string, scopes?: string[] }} principal
+ * @param {string[]} allowedRoles
+ * @param {string | string[]} requiredScopes
+ * @returns {Response | null}
+ */
+function authorize(principal, allowedRoles, requiredScopes) {
+  const role = String(principal?.role || "").toLowerCase().trim();
+  if (!allowedRoles.includes(role)) {
+    return json(403, {
+      error: "FORBIDDEN",
+      message: `Role '${role || "unknown"}' is not permitted for this operation (requires: ${allowedRoles.join(", ")})`,
+    });
+  }
+
+  const granted = Array.isArray(principal?.scopes) ? principal.scopes : [];
+  const needed = Array.isArray(requiredScopes) ? requiredScopes : [requiredScopes];
+  const hasScope = granted.some((s) => {
+    if (s === "*") return true;
+    for (const req of needed) {
+      if (s === req) return true;
+      const prefix = req.split(":")[0] + ":*";
+      if (s === prefix) return true;
+    }
+    return false;
+  });
+
+  if (!hasScope) {
+    return json(403, {
+      error: "INSUFFICIENT_SCOPE",
+      message: `Bearer token lacks required scope (${needed.join(" or ")})`,
+    });
+  }
+  return null;
+}
+
 async function resolvePublicJwks(env) {
   if (env.keyRing && typeof env.keyRing.exportJwks === "function") {
     return env.keyRing.exportJwks();
@@ -178,6 +215,8 @@ export async function handleRequest(request, env) {
   try {
     // POST /api/v2/hosts/heartbeat
     if (method === "POST" && path === "/api/v2/hosts/heartbeat") {
+      const denied = authorize(principal, ["tenant_owner", "operator", "daemon"], "hosts:heartbeat");
+      if (denied) return denied;
       const body = await request.json();
       const maxHosts = Number.isInteger(env.PLAN_MAX_HOSTS) ? env.PLAN_MAX_HOSTS : defaultMaxHosts;
       const resp = await stub.fetch(
@@ -196,20 +235,24 @@ export async function handleRequest(request, env) {
 
     // GET /api/v2/hosts
     if (method === "GET" && path === "/api/v2/hosts") {
+      const denied = authorize(principal, ["tenant_owner", "operator", "daemon", "auditor"], "hosts:read");
+      if (denied) return denied;
       const resp = await stub.fetch(new Request("https://do.internal/internal/hosts", { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 
     // DELETE /api/v2/hosts/:id
     if (method === "DELETE" && path.startsWith("/api/v2/hosts/")) {
-      if (principal.role !== "tenant_owner" && principal.role !== "operator") {
-        return json(403, { error: "FORBIDDEN", message: "Host deletion requires tenant_owner or operator role" });
-      }
+      const denied = authorize(principal, ["tenant_owner", "operator"], "hosts:delete");
+      if (denied) return denied;
       const hostId = path.slice("/api/v2/hosts/".length);
       const resp = await stub.fetch(
         new Request(`https://do.internal/internal/hosts/${hostId}`, {
           method: "DELETE",
-          headers: { "X-Actor-Id": principal.key_id },
+          headers: {
+            "X-Actor-Id": principal.key_id,
+            "X-Actor-Type": principal.role,
+          },
         }),
       );
       return withSecurityHeaders(resp);
@@ -217,6 +260,8 @@ export async function handleRequest(request, env) {
 
     // POST /api/v2/witness/notarize
     if (method === "POST" && path === "/api/v2/witness/notarize") {
+      const denied = authorize(principal, ["tenant_owner", "operator", "daemon", "agent"], "witness:notarize");
+      if (denied) return denied;
       const body = await request.json();
       const resp = await stub.fetch(
         new Request("https://do.internal/internal/witness/notarize", {
@@ -233,12 +278,20 @@ export async function handleRequest(request, env) {
 
     // GET /api/v2/killswitch
     if (method === "GET" && path === "/api/v2/killswitch") {
+      const denied = authorize(principal, ["tenant_owner", "operator", "daemon", "agent", "auditor"], "killswitch:read");
+      if (denied) return denied;
       const resp = await stub.fetch(new Request("https://do.internal/internal/killswitch", { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 
     // POST /api/v2/killswitch
     if (method === "POST" && path === "/api/v2/killswitch") {
+      const denied = authorize(
+        principal,
+        ["tenant_owner", "operator", "daemon", "agent"],
+        ["killswitch:tighten", "killswitch:write"],
+      );
+      if (denied) return denied;
       const body = await request.json();
       // Reject any client attempting to spoof vendor role in payload
       const effectiveRole =
@@ -265,18 +318,16 @@ export async function handleRequest(request, env) {
 
     // GET /api/v2/keys
     if (method === "GET" && path === "/api/v2/keys") {
-      if (principal.role !== "tenant_owner" && principal.role !== "auditor") {
-        return json(403, { error: "FORBIDDEN", message: "Listing keys requires tenant_owner or auditor role" });
-      }
+      const denied = authorize(principal, ["tenant_owner", "auditor"], "keys:read");
+      if (denied) return denied;
       const resp = await stub.fetch(new Request("https://do.internal/internal/keys", { method: "GET" }));
       return withSecurityHeaders(resp);
     }
 
     // POST /api/v2/keys
     if (method === "POST" && path === "/api/v2/keys") {
-      if (principal.role !== "tenant_owner") {
-        return json(403, { error: "FORBIDDEN", message: "Creating subkeys requires tenant_owner role" });
-      }
+      const denied = authorize(principal, ["tenant_owner"], "keys:write");
+      if (denied) return denied;
       const body = await request.json();
       const resp = await stub.fetch(
         new Request("https://do.internal/internal/keys", {
@@ -290,9 +341,8 @@ export async function handleRequest(request, env) {
 
     // DELETE /api/v2/keys/:id
     if (method === "DELETE" && path.startsWith("/api/v2/keys/")) {
-      if (principal.role !== "tenant_owner") {
-        return json(403, { error: "FORBIDDEN", message: "Revoking subkeys requires tenant_owner role" });
-      }
+      const denied = authorize(principal, ["tenant_owner"], "keys:write");
+      if (denied) return denied;
       const keyId = path.slice("/api/v2/keys/".length);
       const resp = await stub.fetch(
         new Request(`https://do.internal/internal/keys/${keyId}`, {
@@ -305,6 +355,8 @@ export async function handleRequest(request, env) {
 
     // POST /api/v2/go/verify-nonce
     if (method === "POST" && path === "/api/v2/go/verify-nonce") {
+      const denied = authorize(principal, ["tenant_owner", "operator", "daemon"], "go:verify");
+      if (denied) return denied;
       const body = await request.json();
       const resp = await stub.fetch(
         new Request("https://do.internal/internal/go/verify-nonce", {
@@ -323,9 +375,8 @@ export async function handleRequest(request, env) {
 
     // GET /api/v2/audit/export
     if (method === "GET" && path === "/api/v2/audit/export") {
-      if (principal.role !== "tenant_owner" && principal.role !== "auditor") {
-        return json(403, { error: "FORBIDDEN", message: "Audit export requires tenant_owner or auditor role" });
-      }
+      const denied = authorize(principal, ["tenant_owner", "auditor"], "audit:export");
+      if (denied) return denied;
       const qs = url.search || "";
       const resp = await stub.fetch(new Request(`https://do.internal/internal/audit/export${qs}`, { method: "GET" }));
       return withSecurityHeaders(resp);

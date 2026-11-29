@@ -63,3 +63,37 @@ func TestTightenOnlyOrdering(t *testing.T) {
 		t.Fatal("same-mode transition is not strictly tightening")
 	}
 }
+
+func TestShellChainedAndFullPathBypassDetection(t *testing.T) {
+	b := DefaultEnterpriseBundle("tenant-acme")
+
+	bypassAttempts := []struct {
+		cmd      string
+		category string
+	}{
+		{"echo ok&&ssh root@prod.internal", "ssh"},
+		{"echo ok;ssh root@prod.internal", "ssh"},
+		{"cat key|ssh root@prod.internal", "ssh"},
+		{"echo $(ssh root@prod.internal id)", "ssh"},
+		{"echo `ssh root@prod.internal id`", "ssh"},
+		{"/usr/bin/ssh root@prod.internal", "ssh"},
+		{`C:\Windows\System32\OpenSSH\ssh.exe root@prod.internal`, "ssh"},
+		{"sudo -u deploy /usr/local/bin/terraform apply plan.out", "terraform"},
+		{"FOO=1 env /usr/bin/kubectl apply -f deploy.yaml", "deploy"},
+		{`bash -c "ssh ops@prod.internal"`, "ssh"},
+		{"ssh\tops@prod.internal", "ssh"},
+	}
+
+	for _, tc := range bypassAttempts {
+		d := b.EvaluateCommand(tc.cmd, false, true)
+		if d.Allowed || d.Action != "require_jit_go" || d.Category != tc.category {
+			t.Fatalf("bypass command %q should trigger require_jit_go (%s), got %+v", tc.cmd, tc.category, d)
+		}
+	}
+
+	// Harmless command mentioning "ssh" as a string argument must NOT false-positive
+	benign := b.EvaluateCommand(`echo "ssh docs ready"`, false, false)
+	if !benign.Allowed || benign.Action != "allow" {
+		t.Fatalf("expected benign echo command allowed, got %+v", benign)
+	}
+}

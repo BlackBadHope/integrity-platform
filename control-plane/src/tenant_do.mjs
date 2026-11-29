@@ -1022,7 +1022,7 @@ export class TenantDO {
   async createSubkey({
     label,
     role = "daemon",
-    scopes = ["hosts:heartbeat", "witness:notarize", "killswitch:read", "killswitch:tighten"],
+    scopes = ["hosts:heartbeat", "hosts:read", "witness:notarize", "killswitch:read", "killswitch:tighten", "go:verify"],
     createdBy = "tenant_owner",
     expiresAt = null,
     rawToken = null,
@@ -1353,7 +1353,8 @@ export class TenantDO {
       if (method === "DELETE" && url.pathname.startsWith("/internal/hosts/")) {
         const hostId = decodeURIComponent(url.pathname.slice("/internal/hosts/".length));
         const actor = request.headers.get("X-Actor-Id") || "owner";
-        return jsonResponse(200, this.deleteHost(hostId, { actorType: "tenant_owner", actorId: actor }));
+        const actorType = request.headers.get("X-Actor-Type") || "tenant_owner";
+        return jsonResponse(200, this.deleteHost(hostId, { actorType, actorId: actor }));
       }
       if (method === "POST" && url.pathname === "/internal/witness/notarize") {
         const body = await request.json();

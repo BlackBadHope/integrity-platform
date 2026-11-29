@@ -509,3 +509,147 @@ test("7. HTTP Worker router enforces security headers, JWKS, subkey auth, and to
 
   db.close();
 });
+
+// -----------------------------------------------------------------------------
+// 8. RBAC + Fine-Grained Scope Enforcement + Accurate Actor Type in Audit Log
+// -----------------------------------------------------------------------------
+test("8. Edge Worker enforces principal.scopes, blocks auditor on all write routes, and preserves operator actorType on DELETE host", async () => {
+  const { tenantDo, keyRing, db } = await createTestTenant({ defaultMaxHosts: 10 });
+
+  const auditorKey = await tenantDo.createSubkey({
+    label: "soc2-auditor",
+    role: "auditor",
+    scopes: ["hosts:read", "killswitch:read", "keys:read", "audit:export"],
+  });
+  const auditorWildcardKey = await tenantDo.createSubkey({
+    label: "soc2-auditor-wildcard",
+    role: "auditor",
+    scopes: ["*"],
+  });
+  const narrowDaemonKey = await tenantDo.createSubkey({
+    label: "narrow-daemon",
+    role: "daemon",
+    scopes: ["hosts:heartbeat"],
+  });
+  const operatorKey = await tenantDo.createSubkey({
+    label: "sre-operator",
+    role: "operator",
+    scopes: ["hosts:read", "hosts:delete", "killswitch:read", "killswitch:tighten"],
+  });
+
+  const env = {
+    keyRing,
+    DEFAULT_MAX_HOSTS: "10",
+    RATE_LIMIT_CAPACITY: "100",
+    RATE_LIMIT_REFILL_PER_SEC: "50",
+    resolveTenantStub: () => tenantDo,
+  };
+
+  const mkHeaders = (token) => ({
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    "CF-Connecting-IP": "198.51.100.77",
+    "X-Integrity-Tenant": "tenant-acme-prod",
+  });
+
+  // 1. Auditor (even with wildcard scopes) MUST be denied on ALL write endpoints
+  const auditorWriteRequests = [
+    new Request("https://api.integrity.dev/api/v2/hosts/heartbeat", {
+      method: "POST",
+      headers: mkHeaders(auditorWildcardKey.token),
+      body: JSON.stringify({ host_id: "h-auditor", hostname: "h-a" }),
+    }),
+    new Request("https://api.integrity.dev/api/v2/witness/notarize", {
+      method: "POST",
+      headers: mkHeaders(auditorWildcardKey.token),
+      body: JSON.stringify({ host_id: "h-auditor", event_sha256: await sha256Hex("auditor-try") }),
+    }),
+    new Request("https://api.integrity.dev/api/v2/killswitch", {
+      method: "POST",
+      headers: mkHeaders(auditorWildcardKey.token),
+      body: JSON.stringify({ mode: "LOCKDOWN", expectedVersion: 1, reason: "auditor_attempt" }),
+    }),
+    new Request("https://api.integrity.dev/api/v2/go/verify-nonce", {
+      method: "POST",
+      headers: mkHeaders(auditorWildcardKey.token),
+      body: JSON.stringify({
+        nonce: "nonce_auditor_1234567890abcdef",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    }),
+  ];
+
+  for (const req of auditorWriteRequests) {
+    const resp = await handleRequest(req, env);
+    assert.equal(resp.status, 403, `Auditor must be denied 403 on ${req.method} ${req.url}, got ${resp.status}`);
+    const body = await resp.json();
+    assert.equal(body.error, "FORBIDDEN");
+  }
+
+  // Auditor CAN call read-only endpoints matching its scopes
+  for (const readPath of ["/api/v2/hosts", "/api/v2/killswitch", "/api/v2/keys", "/api/v2/audit/export"]) {
+    const resp = await handleRequest(
+      new Request(`https://api.integrity.dev${readPath}`, { headers: mkHeaders(auditorKey.token) }),
+      env,
+    );
+    assert.equal(resp.status, 200, `Auditor should be allowed on GET ${readPath}`);
+  }
+
+  // 2. Narrow daemon with ONLY ["hosts:heartbeat"] succeeds on heartbeat, gets 403 INSUFFICIENT_SCOPE elsewhere
+  const hbOk = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/hosts/heartbeat", {
+      method: "POST",
+      headers: mkHeaders(narrowDaemonKey.token),
+      body: JSON.stringify({ host_id: "host-to-delete", hostname: "node-del", os: "linux", arch: "amd64" }),
+    }),
+    env,
+  );
+  assert.equal(hbOk.status, 201);
+
+  const witnessDenied = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/witness/notarize", {
+      method: "POST",
+      headers: mkHeaders(narrowDaemonKey.token),
+      body: JSON.stringify({ host_id: "host-to-delete", event_sha256: await sha256Hex("narrow-try") }),
+    }),
+    env,
+  );
+  assert.equal(witnessDenied.status, 403);
+  assert.equal((await witnessDenied.json()).error, "INSUFFICIENT_SCOPE");
+
+  const nonceDenied = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/go/verify-nonce", {
+      method: "POST",
+      headers: mkHeaders(narrowDaemonKey.token),
+      body: JSON.stringify({
+        nonce: "nonce_narrow_1234567890abcdef",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    }),
+    env,
+  );
+  assert.equal(nonceDenied.status, 403);
+  assert.equal((await nonceDenied.json()).error, "INSUFFICIENT_SCOPE");
+
+  // 3. Operator deletes host -> audit log MUST record actor.type === "operator" (never hardcoded "tenant_owner")
+  const delResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/hosts/host-to-delete", {
+      method: "DELETE",
+      headers: mkHeaders(operatorKey.token),
+    }),
+    env,
+  );
+  assert.equal(delResp.status, 200);
+
+  const ndjson = await tenantDo.exportAuditNdjson();
+  const events = ndjson
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const deleteEvt = events.find((e) => e.activity_name === "host.delete" && e.target === "host-to-delete");
+  assert.ok(deleteEvt, "Expected host.delete audit event");
+  assert.equal(deleteEvt.actor.type, "operator", "DELETE host audit event must preserve operator actorType");
+  assert.equal(deleteEvt.actor.uid, operatorKey.key_id);
+
+  db.close();
+});

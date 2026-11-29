@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/evidence"
+	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/gotoken"
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/ipc"
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/policy"
 )
@@ -62,18 +64,22 @@ func (eb *EventBus) Count() int64 {
 
 // Daemon is the privileged endpoint security agent (`root` on Linux/macOS, `SYSTEM` on Windows).
 type Daemon struct {
-	mu           sync.RWMutex
-	bundle       *policy.Bundle
-	evidence     *evidence.Cache
-	bus          *EventBus
-	startedAt    time.Time
-	controlPlane string
-	bearerToken  string
-	hostID       string
-	lastSyncAt   time.Time
+	mu                     sync.RWMutex
+	bundle                 *policy.Bundle
+	evidence               *evidence.Cache
+	bus                    *EventBus
+	keys                   *gotoken.KeyRing
+	verifier               *gotoken.Verifier
+	startedAt              time.Time
+	controlPlane           string
+	bearerToken            string
+	hostID                 string
+	lastSyncAt             time.Time
+	cloudKillswitchVersion int64
+	localPanicActive       bool
 }
 
-func NewDaemon(tenantID, controlPlane, bearerToken, policyPath string) (*Daemon, error) {
+func NewDaemon(tenantID, controlPlane, bearerToken, policyPath, jwksPath string) (*Daemon, error) {
 	bundle := policy.DefaultEnterpriseBundle(tenantID)
 	if policyPath != "" {
 		raw, err := os.ReadFile(policyPath)
@@ -90,6 +96,17 @@ func NewDaemon(tenantID, controlPlane, bearerToken, policyPath string) (*Daemon,
 		bundle = &custom
 	}
 
+	keys := gotoken.NewKeyRing()
+	if jwksPath != "" {
+		if err := keys.LoadJWKSFile(jwksPath); err != nil {
+			return nil, fmt.Errorf("load JWKS %s: %w", jwksPath, err)
+		}
+	}
+
+	cleanCP := strings.TrimRight(strings.TrimSpace(controlPlane), "/")
+	cleanToken := strings.TrimSpace(bearerToken)
+	httpClient := &http.Client{Timeout: 4 * time.Second}
+
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "unknown-host"
@@ -99,15 +116,17 @@ func NewDaemon(tenantID, controlPlane, bearerToken, policyPath string) (*Daemon,
 		bundle:       bundle,
 		evidence:     evidence.NewCache(),
 		bus:          NewEventBus(1024),
+		keys:         keys,
+		verifier:     gotoken.NewVerifier(keys, cleanCP, cleanToken, httpClient),
 		startedAt:    time.Now().UTC(),
-		controlPlane: controlPlane,
-		bearerToken:  bearerToken,
+		controlPlane: cleanCP,
+		bearerToken:  cleanToken,
 		hostID:       hostname,
 		lastSyncAt:   time.Now().UTC(),
 	}, nil
 }
 
-func (d *Daemon) handleIPC(_ context.Context, req ipc.Request) ipc.Response {
+func (d *Daemon) handleIPC(ctx context.Context, req ipc.Request) ipc.Response {
 	switch req.Op {
 	case "status":
 		d.mu.RLock()
@@ -126,13 +145,25 @@ func (d *Daemon) handleIPC(_ context.Context, req ipc.Request) ipc.Response {
 		}
 
 	case "panic":
+		target := policy.ModeLockdown
+		if strings.TrimSpace(req.Mode) != "" {
+			target = policy.KillswitchMode(strings.ToUpper(strings.TrimSpace(req.Mode)))
+		}
+		if target != policy.ModeReadOnly && target != policy.ModeLockdown && target != policy.ModeKill {
+			return ipc.Response{
+				OK:      false,
+				Allowed: false,
+				Action:  "deny",
+				Reason:  fmt.Sprintf("invalid panic mode %q (must tighten to READ_ONLY, LOCKDOWN, or KILL)", req.Mode),
+			}
+		}
+
 		d.mu.Lock()
 		prev := d.bundle.Killswitch
-		if policy.CanTighten(prev, policy.ModeLockdown) {
-			d.bundle.Killswitch = policy.ModeLockdown
-		} else if policy.CanTighten(prev, policy.ModeKill) {
-			d.bundle.Killswitch = policy.ModeKill
+		if policy.CanTighten(prev, target) {
+			d.bundle.Killswitch = target
 		}
+		d.localPanicActive = true
 		mode := d.bundle.Killswitch
 		tenantID := d.bundle.TenantID
 		sha := d.bundle.DigestSHA256()
@@ -211,9 +242,22 @@ func (d *Daemon) handleIPC(_ context.Context, req ipc.Request) ipc.Response {
 			hasFreshEvidence, _ = d.evidence.HasFresh(digest, b.EvidenceGate.RequiredChecks, maxAge, time.Now().UTC())
 		}
 
-		// Local GO-Token structural check (full single-use nonce consumption verified against TenantDO /api/v2/go/verify-nonce)
-		hasGoToken := len(req.GoToken) >= 16
-		dec := b.EvaluateCommand(req.Command, hasGoToken, hasFreshEvidence)
+		// Cryptographic Ed25519 JIT GO-Token verification + single-use nonce consumption
+		// (only invoked when the command actually reaches a `require_jit_go` gate so nonces are never wasted).
+		hasValidGoToken := false
+		goErrReason := ""
+		if rule, needsGo := b.NeedsGoToken(req.Command, hasFreshEvidence); needsGo && strings.TrimSpace(req.GoToken) != "" {
+			if _, err := d.verifier.VerifyAndConsume(ctx, req.GoToken, b.TenantID, rule.Category, req.Command, time.Now().UTC()); err == nil {
+				hasValidGoToken = true
+			} else {
+				goErrReason = err.Error()
+			}
+		}
+
+		dec := b.EvaluateCommand(req.Command, hasValidGoToken, hasFreshEvidence)
+		if !dec.Allowed && goErrReason != "" {
+			dec.Reason = fmt.Sprintf("%s (GO-Token rejected: %s)", dec.Reason, goErrReason)
+		}
 
 		d.bus.Publish(LocalEvent{
 			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -251,13 +295,16 @@ func (d *Daemon) handleIPC(_ context.Context, req ipc.Request) ipc.Response {
 	}
 }
 
-// runCloudSyncLoop polls TenantDO /api/v2/killswitch in the background (or subscribes via SSE/WS)
-// so the hot hook path stays <2ms completely off the network.
+// runCloudSyncLoop polls TenantDO /api/v2/killswitch and refreshes public JWKS in the background
+// so the hot hook path stays <2ms completely off the network for normal commands.
 func (d *Daemon) runCloudSyncLoop(ctx context.Context) {
 	if d.controlPlane == "" || d.bearerToken == "" {
 		return
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
+	_ = d.keys.LoadJWKSFromURL(ctx, client, d.controlPlane+"/.well-known/jwks.json")
+	d.syncKillswitchOnce(ctx, client)
+
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 
@@ -272,11 +319,18 @@ func (d *Daemon) runCloudSyncLoop(ctx context.Context) {
 }
 
 func (d *Daemon) syncKillswitchOnce(ctx context.Context, client *http.Client) {
+	d.mu.RLock()
+	tenantID := d.bundle.TenantID
+	d.mu.RUnlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.controlPlane+"/api/v2/killswitch", nil)
 	if err != nil {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+d.bearerToken)
+	if tenantID != "" {
+		req.Header.Set("X-Integrity-Tenant", tenantID)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return
@@ -286,16 +340,61 @@ func (d *Daemon) syncKillswitchOnce(ctx context.Context, client *http.Client) {
 		return
 	}
 	var ks struct {
-		Mode policy.KillswitchMode `json:"mode"`
+		Mode      policy.KillswitchMode `json:"mode"`
+		Version   int64                 `json:"version"`
+		UpdatedBy string                `json:"updated_by"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&ks); err != nil {
 		return
 	}
-	if ks.Mode.Severity() >= 0 {
-		d.mu.Lock()
+	if ks.Mode.Severity() < 0 {
+		return
+	}
+
+	var ignoredLoosen bool
+	var currentMode policy.KillswitchMode
+
+	d.mu.Lock()
+	currentMode = d.bundle.Killswitch
+	now := time.Now().UTC()
+	switch {
+	case ks.Mode.Severity() > currentMode.Severity():
+		// Cloud posture is stricter: always tighten immediately.
 		d.bundle.Killswitch = ks.Mode
-		d.lastSyncAt = time.Now().UTC()
-		d.mu.Unlock()
+		if ks.Version > d.cloudKillswitchVersion {
+			d.cloudKillswitchVersion = ks.Version
+		}
+		d.lastSyncAt = now
+	case ks.Mode.Severity() < currentMode.Severity():
+		// Cloud posture is looser: NEVER overwrite a local panic lockdown, and only allow
+		// cloud-originated loosening when verified tenant_owner advances the CAS version.
+		if d.localPanicActive {
+			ignoredLoosen = true
+		} else if ks.Version > d.cloudKillswitchVersion && strings.HasPrefix(ks.UpdatedBy, "tenant_owner:") {
+			d.bundle.Killswitch = ks.Mode
+			d.cloudKillswitchVersion = ks.Version
+			d.lastSyncAt = now
+		} else {
+			ignoredLoosen = true
+		}
+	default:
+		if ks.Version > d.cloudKillswitchVersion {
+			d.cloudKillswitchVersion = ks.Version
+		}
+		d.lastSyncAt = now
+	}
+	d.mu.Unlock()
+
+	if ignoredLoosen {
+		d.bus.Publish(LocalEvent{
+			Timestamp: now.Format(time.RFC3339Nano),
+			Kind:      "killswitch.cloud_loosen_ignored",
+			Actor:     "cloud-sync",
+			Action:    "keep_strict",
+			Allowed:   false,
+			Mode:      string(currentMode),
+			Reason:    fmt.Sprintf("Refused to loosen local mode %s to cloud mode %s (version=%d updated_by=%s)", currentMode, ks.Mode, ks.Version, ks.UpdatedBy),
+		})
 	}
 }
 
@@ -303,11 +402,12 @@ func main() {
 	endpoint := flag.String("ipc", ipc.DefaultEndpoint(), "local IPC socket/pipe endpoint")
 	tenantID := flag.String("tenant", "tenant-acme-prod", "tenant identifier")
 	policyPath := flag.String("policy", "", "optional path to JSON policy bundle")
+	jwksPath := flag.String("jwks", os.Getenv("INTEGRITY_JWKS_PATH"), "optional path to Ed25519 JWKS JSON file")
 	controlPlane := flag.String("control-plane", os.Getenv("INTEGRITY_CONTROL_PLANE_URL"), "Cloudflare Workers control-plane base URL")
 	token := flag.String("token", os.Getenv("INTEGRITY_DAEMON_TOKEN"), "scoped daemon bearer token")
 	flag.Parse()
 
-	daemon, err := NewDaemon(*tenantID, *controlPlane, *token, *policyPath)
+	daemon, err := NewDaemon(*tenantID, *controlPlane, *token, *policyPath, *jwksPath)
 	if err != nil {
 		log.Fatalf("integrityd startup failed: %v", err)
 	}
@@ -321,6 +421,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("integrityd IPC bind failed on %s: %v", *endpoint, err)
 	}
+	defer srv.Close()
 	log.Printf("integrityd %s listening on %s (%s) tenant=%s policy_sha256=%s",
 		daemonVersion, srv.Addr(), ipc.TransportName(), daemon.bundle.TenantID, daemon.bundle.DigestSHA256()[:12])
 

@@ -53,7 +53,7 @@ func printUsage() {
 Usage:
   integrity hook --format claude|cursor|codex|gemini|antigravity [--ipc <addr>] [--command <cmd>]
   integrity status [--ipc <addr>]
-  integrity panic [--reason <reason>] [--mode LOCKDOWN|KILL] [--ipc <addr>]
+  integrity panic [--reason <reason>] [--mode READ_ONLY|LOCKDOWN|KILL] [--ipc <addr>]
   integrity evidence [--check <name>] [--ipc <addr>] -- <command...>`)
 }
 
@@ -215,7 +215,16 @@ func runPanic(args []string) int {
 	fs := flag.NewFlagSet("panic", flag.ContinueOnError)
 	endpoint := fs.String("ipc", ipc.DefaultEndpoint(), "integrityd local IPC endpoint")
 	reason := fs.String("reason", "operator_panic_button", "incident reason")
+	mode := fs.String("mode", "LOCKDOWN", "target killswitch tightening mode: READ_ONLY|LOCKDOWN|KILL")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	targetMode := strings.ToUpper(strings.TrimSpace(*mode))
+	switch targetMode {
+	case "READ_ONLY", "LOCKDOWN", "KILL":
+	default:
+		fmt.Fprintf(os.Stderr, "invalid --mode %q (expected READ_ONLY, LOCKDOWN, or KILL)\n", *mode)
 		return 2
 	}
 
@@ -224,6 +233,7 @@ func runPanic(args []string) int {
 
 	resp, err := ipc.Call(ctx, *endpoint, ipc.Request{
 		Op:     "panic",
+		Mode:   targetMode,
 		Reason: *reason,
 		Actor:  "cli-panic",
 	})

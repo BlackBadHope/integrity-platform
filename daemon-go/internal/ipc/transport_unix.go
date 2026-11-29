@@ -26,24 +26,35 @@ func TransportName() string {
 	return "unix-domain-socket"
 }
 
-func listenLocal(addr string) (net.Listener, error) {
+func requiresTokenAuth() bool {
+	return false
+}
+
+func resolveDialAddr(addr string) string {
 	if addr == "" {
-		addr = DefaultEndpoint()
+		return DefaultEndpoint()
 	}
+	return addr
+}
+
+func listenLocal(addr string) (net.Listener, error) {
+	addr = resolveDialAddr(addr)
 	_ = os.Remove(addr)
 	ln, err := net.Listen("unix", addr)
 	if err != nil {
 		return nil, err
 	}
-	// Restrict socket access to root/daemon owner and authorized local group.
-	_ = os.Chmod(addr, 0o660)
+	// Restrict socket access to daemon owner (0600 for non-root, 0660 for root/authorized group).
+	if os.Geteuid() == 0 {
+		_ = os.Chmod(addr, 0o660)
+	} else {
+		_ = os.Chmod(addr, 0o600)
+	}
 	return ln, nil
 }
 
 func dialLocal(ctx context.Context, addr string) (net.Conn, error) {
-	if addr == "" {
-		addr = DefaultEndpoint()
-	}
+	addr = resolveDialAddr(addr)
 	var d net.Dialer
 	d.Timeout = 1 * time.Second
 	return d.DialContext(ctx, "unix", addr)
