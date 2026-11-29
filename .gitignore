@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+dist/
+coverage/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+Thumbs.db
+daemon-go/bin/
+*.exe

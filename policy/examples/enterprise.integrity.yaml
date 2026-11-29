@@ -1,0 +1,202 @@
+# yaml-language-server: $schema=../integrity.schema.json
+# Integrity Platform 2.0 — Enterprise Reference Execution Firewall Policy
+# Single unified Policy-as-Code bundle distributed to `integrityd` across Linux, macOS, and Windows endpoints.
+
+apiVersion: integrity.dev/v2
+kind: ExecutionFirewallPolicy
+
+metadata:
+  name: acme-corp-prod-execution-firewall
+  tenant_id: tenant-acme-prod
+  revision: "2026.11.29-r1"
+  environment: production
+  owner_team: security-platform-engineering
+  compliance_profiles:
+    - SOC2-Type2
+    - ISO27001
+    - PCI-DSS-4.0
+
+killswitch:
+  default_mode: OPEN
+  # If endpoint loses contact with TenantDO beyond lease_ttl_seconds, fail closed to READ_ONLY
+  offline_fallback_mode: READ_ONLY
+  lease_ttl_seconds: 300
+  # Autonomous agents and daemons can ONLY tighten posture (e.g. OPEN -> LOCKDOWN -> KILL)
+  tighten_only_roles:
+    - agent
+    - daemon
+    - operator
+    - ci
+  loosen_authority:
+    allowed_roles:
+      - tenant_owner
+    require_webauthn_or_owner_key: true
+    vendor_backdoor_enabled: false
+
+jit_go_tokens:
+  enforce_single_use_nonce: true
+  max_ttl_seconds: 900
+  witness_notarization_required: true
+  rules:
+    - id: jit-ssh-production
+      category: ssh
+      description: Gate interactive or batch SSH/SCP/RSYNC execution against production bastions and fleet hosts.
+      action: require_jit_go
+      match_commands:
+        - "ssh "
+        - "scp "
+        - "sftp "
+        - "rsync -e ssh"
+        - "ansible-playbook"
+      deny_arg_patterns:
+        - "StrictHostKeyChecking=no"
+        - "UserKnownHostsFile=/dev/null"
+      ttl_seconds: 300
+      approver_groups:
+        - sre-oncall
+        - secops-lead
+      require_mfa: true
+      require_evidence_gate: true
+      require_rollback_plan: true
+
+    - id: jit-deploy-production
+      category: deploy
+      description: Gate production rollouts across Kubernetes, Cloudflare Workers, Helm, and Fly/ECS.
+      action: require_jit_go
+      match_commands:
+        - "kubectl apply"
+        - "kubectl rollout"
+        - "kubectl delete"
+        - "helm upgrade"
+        - "wrangler deploy"
+        - "docker push"
+      deny_arg_patterns:
+        - "--force --grace-period=0"
+        - "--no-verify"
+      ttl_seconds: 600
+      approver_groups:
+        - release-engineering
+        - sre-oncall
+      require_mfa: true
+      require_evidence_gate: true
+      require_rollback_plan: true
+
+    - id: jit-terraform-state-write
+      category: terraform
+      description: Gate all infrastructure mutations via Terraform, OpenTofu, or Pulumi.
+      action: require_jit_go
+      match_commands:
+        - "terraform apply"
+        - "terraform destroy"
+        - "terraform import"
+        - "tofu apply"
+        - "tofu destroy"
+        - "pulumi up"
+      deny_arg_patterns:
+        - "-auto-approve"
+      ttl_seconds: 600
+      approver_groups:
+        - cloud-infra-admins
+        - secops-lead
+      require_mfa: true
+      require_evidence_gate: true
+      require_rollback_plan: true
+
+    - id: jit-db-write-production
+      category: db_write
+      description: Gate direct SQL writes, schema migrations, and database restore/drop commands.
+      action: require_jit_go
+      match_commands:
+        - "psql "
+        - "mysql "
+        - "mongosh "
+        - "prisma migrate deploy"
+        - "alembic upgrade"
+        - "flyway migrate"
+      deny_arg_patterns:
+        - "DROP DATABASE"
+        - "TRUNCATE TABLE"
+        - "DELETE FROM "
+      ttl_seconds: 300
+      approver_groups:
+        - dba-oncall
+        - data-governance
+      require_mfa: true
+      require_evidence_gate: true
+      require_rollback_plan: true
+
+evidence_gate:
+  enabled: true
+  max_age_seconds: 1800
+  bind_git_index_sha256: true
+  fail_closed_on_dirty_tree: true
+  reuse_pass_on_identical_digest: true
+  tiers:
+    - name: production-mutation
+      applies_to_categories:
+        - deploy
+        - terraform
+        - db_write
+      required_checks:
+        - unit-tests
+        - secret-scan
+        - static-analysis
+      max_age_seconds: 1800
+    - name: host-ssh-operations
+      applies_to_categories:
+        - ssh
+      required_checks:
+        - precheck-snapshot
+      max_age_seconds: 600
+
+# ONE canonical secret redaction ruleset shared identically across daemon-go, IDE hooks,
+# Witness pre-hashers, and SIEM exporters — zero drift between components.
+secret_redaction:
+  mode: block_on_match
+  replacement_template: "[REDACTED:{{rule_id}}]"
+  entropy_threshold: 4.5
+  allowlist_paths:
+    - "**/*.test.*"
+    - "**/testdata/**"
+  rules:
+    - id: AWS_ACCESS_KEY_ID
+      description: AWS IAM Access Key ID (AKIA / ASIA)
+      pattern: "(?:AKIA|ASIA)[0-9A-Z]{16}"
+      action: block
+      severity: critical
+
+    - id: GITHUB_TOKEN
+      description: GitHub Personal Access, OAuth, or Fine-Grained Token
+      pattern: "(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,255}"
+      action: block
+      severity: critical
+
+    - id: PRIVATE_KEY_PEM
+      description: PEM-encoded RSA, EC, OpenSSH, or Ed25519 Private Key block
+      pattern: "-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"
+      action: block
+      severity: critical
+
+    - id: OPENAI_ANTHROPIC_API_KEY
+      description: LLM Provider API Keys (OpenAI sk-*, Anthropic sk-ant-*)
+      pattern: "sk-(?:proj-|ant-api\\d{2}-)?[A-Za-z0-9_-]{24,}"
+      action: block
+      severity: critical
+
+    - id: INTEGRITY_BEARER_TOKEN
+      description: Integrity Platform v2 Subkey Bearer Token
+      pattern: "intg_v2_[a-f0-9]{48}"
+      action: block
+      severity: critical
+
+    - id: DATABASE_CREDENTIAL_URI
+      description: Embedded database credentials in connection URI
+      pattern: "(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis)://[^\\s:@/]+:[^\\s@/]+@"
+      action: block
+      severity: high
+
+    - id: GENERIC_JWT_BEARER
+      description: Signed JSON Web Token in command line or log stream
+      pattern: "eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"
+      action: redact
+      severity: high

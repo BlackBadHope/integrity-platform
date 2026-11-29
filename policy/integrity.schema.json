@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://integrity.dev/schemas/integrity.policy.v2.schema.json",
+  "title": "Integrity Platform 2.0 Unified Execution Firewall Policy",
+  "description": "Single canonical Policy-as-Code specification unifying Killswitch governance, JIT GO-Token sudo-gate rules, Evidence-Gate freshness requirements, and Secret Redaction across endpoints, IDE hooks, and control-plane verification.",
+  "type": "object",
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "killswitch",
+    "jit_go_tokens",
+    "evidence_gate",
+    "secret_redaction"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "const": "integrity.dev/v2"
+    },
+    "kind": {
+      "type": "string",
+      "const": "ExecutionFirewallPolicy"
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["name", "tenant_id", "revision"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "tenant_id": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{2,64}$" },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["production", "staging", "development"] },
+        "owner_team": { "type": "string" },
+        "compliance_profiles": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["SOC2-Type2", "ISO27001", "PCI-DSS-4.0", "HIPAA", "FedRAMP-High"] },
+          "uniqueItems": true
+        }
+      }
+    },
+    "killswitch": {
+      "type": "object",
+      "description": "Tenant-owned emergency stop and execution posture controls (zero vendor backdoor).",
+      "required": ["default_mode", "offline_fallback_mode", "tighten_only_roles", "loosen_authority"],
+      "additionalProperties": false,
+      "properties": {
+        "default_mode": {
+          "type": "string",
+          "enum": ["OPEN", "READ_ONLY", "LOCKDOWN", "KILL"]
+        },
+        "offline_fallback_mode": {
+          "type": "string",
+          "enum": ["READ_ONLY", "LOCKDOWN", "KILL"],
+          "description": "Fail-closed posture enforced by integrityd when cloud control-plane sync lease expires."
+        },
+        "lease_ttl_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 86400,
+          "default": 300
+        },
+        "tighten_only_roles": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["agent", "daemon", "operator", "ci"] },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "loosen_authority": {
+          "type": "object",
+          "required": ["allowed_roles", "require_webauthn_or_owner_key", "vendor_backdoor_enabled"],
+          "additionalProperties": false,
+          "properties": {
+            "allowed_roles": {
+              "type": "array",
+              "items": { "type": "string", "const": "tenant_owner" },
+              "minItems": 1,
+              "maxItems": 1
+            },
+            "require_webauthn_or_owner_key": {
+              "type": "boolean",
+              "const": true
+            },
+            "vendor_backdoor_enabled": {
+              "type": "boolean",
+              "const": false,
+              "description": "Must always be false; Integrity Platform 2.0 prohibits vendor god-mode overrides."
+            }
+          }
+        }
+      }
+    },
+    "jit_go_tokens": {
+      "type": "object",
+      "description": "Just-In-Time single-use cryptographic GO-Token sudo-gate rules for privileged agent actions.",
+      "required": ["enforce_single_use_nonce", "max_ttl_seconds", "rules"],
+      "additionalProperties": false,
+      "properties": {
+        "enforce_single_use_nonce": {
+          "type": "boolean",
+          "const": true
+        },
+        "max_ttl_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 3600
+        },
+        "witness_notarization_required": {
+          "type": "boolean",
+          "default": true
+        },
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/jitRule" }
+        }
+      }
+    },
+    "evidence_gate": {
+      "type": "object",
+      "description": "Requires fresh, tamper-evident build/test evidence bound to the exact git-index digest before gated actions.",
+      "required": ["enabled", "max_age_seconds", "bind_git_index_sha256", "fail_closed_on_dirty_tree", "tiers"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "max_age_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
+        "bind_git_index_sha256": { "type": "boolean" },
+        "fail_closed_on_dirty_tree": { "type": "boolean" },
+        "reuse_pass_on_identical_digest": { "type": "boolean", "default": true },
+        "tiers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "applies_to_categories", "required_checks", "max_age_seconds"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "applies_to_categories": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["ssh", "deploy", "terraform", "db_write", "release", "secrets"] }
+              },
+              "required_checks": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": 1
+              },
+              "max_age_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 }
+            }
+          }
+        }
+      }
+    },
+    "secret_redaction": {
+      "type": "object",
+      "description": "ONE canonical secret redaction ruleset enforced identically across CLI hooks, daemon IPC, Witness payloads, and SIEM exports.",
+      "required": ["mode", "replacement_template", "entropy_threshold", "rules"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["redact_and_allow", "block_on_match"]
+        },
+        "replacement_template": {
+          "type": "string",
+          "default": "[REDACTED:{{rule_id}}]"
+        },
+        "entropy_threshold": {
+          "type": "number",
+          "minimum": 3.0,
+          "maximum": 6.0
+        },
+        "allowlist_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "description", "pattern", "action", "severity"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Z0-9_]{3,64}$" },
+              "description": { "type": "string" },
+              "pattern": { "type": "string", "minLength": 2 },
+              "action": { "type": "string", "enum": ["redact", "block"] },
+              "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "jitRule": {
+      "type": "object",
+      "required": ["id", "category", "action", "match_commands", "ttl_seconds", "approver_groups", "require_evidence_gate"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9._-]{3,64}$" },
+        "category": {
+          "type": "string",
+          "enum": ["ssh", "deploy", "terraform", "db_write", "release", "secrets"]
+        },
+        "description": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": ["require_jit_go", "deny", "audit_only"]
+        },
+        "match_commands": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "deny_arg_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 3600
+        },
+        "approver_groups": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "require_mfa": {
+          "type": "boolean",
+          "default": true
+        },
+        "require_evidence_gate": {
+          "type": "boolean"
+        },
+        "require_rollback_plan": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  }
+}
