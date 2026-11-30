@@ -22,7 +22,11 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
 });
 
-const DEFAULT_ALLOWED_ORIGINS = new Set(["https://integrity.subnet.zp.ua"]);
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  "https://integrityharness.dev",
+  "https://www.integrityharness.dev",
+  "https://integrity.subnet.zp.ua",
+]);
 const LOCALHOST_ORIGIN_RE = /^http:\/\/localhost(?::\d{1,5})?$/;
 
 /**

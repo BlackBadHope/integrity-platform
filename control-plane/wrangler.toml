@@ -43,6 +43,10 @@ JWKS_CACHE_MAX_AGE = "300"
 [env.staging]
 name = "integrity-control-plane-v2-staging"
 workers_dev = true
+routes = [
+  { pattern = "integrityharness.dev/api/v2/*", zone_name = "integrityharness.dev" },
+  { pattern = "integrityharness.dev/.well-known/jwks.json", zone_name = "integrityharness.dev" },
+]
 
 [[env.staging.durable_objects.bindings]]
 name = "TENANT_DO"
