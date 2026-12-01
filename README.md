@@ -1,9 +1,9 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-    <img src="docs/assets/banner-light.svg" alt="Integrity Platform 2.0 — Local Execution Firewall &amp; Ed25519 Witness Control Plane" width="100%">
-  </picture>
+  <img src="docs/assets/hero.jpg" alt="Integrity Platform 2.0" width="100%">
 </p>
+
+<h1 align="center">Integrity Platform 2.0</h1>
+<p align="center"><b>Local Go execution firewall (integrityd), Cloudflare Durable Object SQLite control plane &amp; offline-verifiable Ed25519 JWKS witness.</b></p>
 
 <p align="center">
   <a href="https://github.com/BlackBadHope/integrity-platform/actions/workflows/ci.yml"><img src="https://github.com/BlackBadHope/integrity-platform/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
