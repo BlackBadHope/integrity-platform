@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-labelledby="title desc">
+  <title id="title">Integrity Platform 2.0 — Local Execution Firewall &amp; Ed25519 Witness Control Plane</title>
+  <desc id="desc">Signature Integrity Harness banner for integrity-platform featuring the 4-Arc Integrity Crest, multi-plane execution firewall centerpiece, and verified runtime metrics.</desc>
+  <defs>
+    <linearGradient id="hero" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F6F9FC"/>
+      <stop offset="100%" stop-color="#EBF4FF"/>
+    </linearGradient>
+    <radialGradient id="crestGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0969DA" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0969DA" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#CBD5E1" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="1278" height="338" rx="18" fill="url(#hero)" stroke="#D0D7DE" stroke-width="1.2"/>
+  <rect x="2" y="2" width="1276" height="336" rx="17" fill="url(#dots)"/>
+
+  <!-- 4-Arc Integrity Crest (cx=146, cy=170) -->
+  <circle cx="146" cy="170" r="112" fill="url(#crestGlow)"/>
+  <circle cx="146" cy="170" r="80" fill="none" stroke="#B6C4D6" stroke-width="1.4" stroke-dasharray="3 5"/>
+
+  <!-- 4 rounded quarter-arcs (r=68) -->
+  <!-- Top-Right: Cobalt (highlighted) -->
+  <path d="M 157.8 103.0 A 68 68 0 0 1 213.0 158.2" fill="none" stroke="#58A6FF" stroke-width="13" stroke-linecap="round"/>
+  <!-- Bottom-Right: Amber-Gold -->
+  <path d="M 213.0 181.8 A 68 68 0 0 1 157.8 237.0" fill="none" stroke="#F0B429" stroke-width="11" stroke-linecap="round" opacity="0.88"/>
+  <!-- Bottom-Left: Violet -->
+  <path d="M 134.2 237.0 A 68 68 0 0 1 79.0 181.8" fill="none" stroke="#A78BFA" stroke-width="11" stroke-linecap="round" opacity="0.88"/>
+  <!-- Top-Left: Phosphor-Mint -->
+  <path d="M 79.0 158.2 A 68 68 0 0 1 134.2 103.0" fill="none" stroke="#2DD4A8" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- Centerpiece: Multi-plane execution firewall + Ed25519 witness nodes -->
+  <circle cx="146" cy="170" r="46" fill="#FFFFFF" stroke="#B6C4D6" stroke-width="1.2"/>
+  <!-- Layered firewall shield planes -->
+  <path d="M 146 134 L 173 145 L 173 171 C 173 189 161 200 146 207 C 131 200 119 189 119 171 L 119 145 Z"
+        fill="#E6F0FD" stroke="#0969DA" stroke-width="2.2" stroke-linejoin="round"/>
+  <!-- Inner firewall gate lines -->
+  <line x1="129" y1="162" x2="163" y2="162" stroke="#0969DA" stroke-width="1.6" stroke-linecap="round" opacity="0.7"/>
+  <line x1="129" y1="178" x2="163" y2="178" stroke="#0D9488" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/>
+  <!-- Ed25519 witness triad nodes -->
+  <line x1="146" y1="150" x2="134" y2="174" stroke="#0D9488" stroke-width="1.5"/>
+  <line x1="146" y1="150" x2="158" y2="174" stroke="#0D9488" stroke-width="1.5"/>
+  <line x1="134" y1="174" x2="158" y2="174" stroke="#0969DA" stroke-width="1.5"/>
+  <circle cx="146" cy="150" r="4.5" fill="#0D9488"/>
+  <circle cx="134" cy="174" r="4.2" fill="#0969DA"/>
+  <circle cx="158" cy="174" r="4.2" fill="#0969DA"/>
+  <circle cx="146" cy="191" r="3.2" fill="#F0B429"/>
+
+  <!-- Right content column -->
+  <rect x="290" y="54" width="413" height="26" rx="13.0" fill="#E6F0FD" stroke="#0969DA" stroke-width="1"/>
+  <text x="304" y="71.0" fill="#0969DA" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">INTEGRITY HARNESS · EXECUTION FIREWALL &amp; CONTROL PLANE</text>
+  <text x="290" y="136" fill="#0F172A" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="46" font-weight="800" letter-spacing="-0.8">integrity-platform</text>
+  <rect x="742" y="104" width="110" height="28" rx="14.0" fill="#E6F7F5" stroke="#0D9488" stroke-width="1"/>
+  <text x="756" y="122.2" fill="#0D9488" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">v2.0 · ACID</text>
+
+  <text x="290" y="182" fill="#475569" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="500">Local &lt;2ms execution firewall, single-use Ed25519 JIT GO-Tokens, and linearizable</text>
+  <text x="290" y="210" fill="#475569" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="500">Cloudflare SQLite Durable Objects witness notarization with offline third-party audit.</text>
+
+  <!-- Subtle divider -->
+  <line x1="290" y1="238" x2="1220" y2="238" stroke="#D8E0EA" stroke-width="1"/>
+
+  <!-- Bottom telemetry stat pills -->
+  <rect x="290.0" y="258" width="227" height="30" rx="15.0" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <circle cx="308.0" cy="273.0" r="3.5" fill="#0969DA"/>
+  <text x="318.0" y="277.0" fill="#0F172A" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Go 1.23 + Node 24 · 0 deps</text><rect x="527.0" y="258" width="227" height="30" rx="15.0" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <circle cx="545.0" cy="273.0" r="3.5" fill="#0D9488"/>
+  <text x="555.0" y="277.0" fill="#0F172A" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">34 tests (21 Go · 13 Node)</text><rect x="764.0" y="258" width="185" height="30" rx="15.0" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <circle cx="782.0" cy="273.0" r="3.5" fill="#0969DA"/>
+  <text x="792.0" y="277.0" fill="#0F172A" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Ed25519 JWKS Offline</text><rect x="959.0" y="258" width="177" height="30" rx="15.0" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <circle cx="977.0" cy="273.0" r="3.5" fill="#B45309"/>
+  <text x="987.0" y="277.0" fill="#0F172A" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Linux · macOS · Win</text>
+</svg>

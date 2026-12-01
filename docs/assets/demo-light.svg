@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 380" width="1280" height="380" role="img" aria-labelledby="title desc">
+  <title id="title">Integrity Platform 2.0 Verified Stress &amp; Cross-Language E2E Output</title>
+  <desc id="desc">Terminal output showing verified Node 24 TenantDO stress benchmarks, 21 Go daemon tests, and cross-language Go-to-Worker Ed25519 E2E verification.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F6F9FC"/>
+      <stop offset="100%" stop-color="#EBF4FF"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#CBD5E1" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="1278" height="378" rx="18" fill="url(#bg)" stroke="#D0D7DE" stroke-width="1.2"/>
+  <rect x="2" y="2" width="1276" height="376" rx="17" fill="url(#dots)"/>
+
+  <!-- Terminal Window -->
+  <rect x="34" y="26" width="1212" height="328" rx="12" fill="#0F172A" stroke="#B6C4D6" stroke-width="1.2"/>
+  <path d="M 34 38 A 12 12 0 0 1 46 26 L 1234 26 A 12 12 0 0 1 1246 38 L 1246 66 L 34 66 Z" fill="#1E293B"/>
+  <line x1="34" y1="66" x2="1246" y2="66" stroke="#263042" stroke-width="1"/>
+
+  <!-- Traffic lights -->
+  <circle cx="58" cy="46" r="5.5" fill="#EF4444"/>
+  <circle cx="78" cy="46" r="5.5" fill="#F0B429"/>
+  <circle cx="98" cy="46" r="5.5" fill="#2DD4A8"/>
+
+  <text x="640" y="50" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">integrity-platform — verified hermetic stress &amp; cross-language E2E suite (Node 24 + Go 1.23)</text>
+
+  <text x="58" y="114" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#58A6FF" font-weight="700">$ </tspan><tspan fill="#E2E8F0">node --test control-plane/tests/test_tenant_do.mjs</tspan></text><text x="58" y="137" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#94A3B8" font-weight="700">  </tspan><tspan fill="#F0B429">[BENCHMARK] 500 concurrent host heartbeats: 500/500 persisted (0 lost) in 30.71 ms</tspan></text><text x="58" y="160" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#94A3B8" font-weight="700">  </tspan><tspan fill="#F0B429">[BENCHMARK] 20 concurrent Pro-plan hosts (maxHosts=3): 3 accepted, 17 rejected (0 TOCTOU) in 1.55 ms</tspan></text><text x="58" y="183" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#94A3B8" font-weight="700">  </tspan><tspan fill="#F0B429">[BENCHMARK] 50 concurrent Ed25519 Witness notarizations: seq 1..50 unbroken, 0 forks, offline JWKS PASS</tspan></text><text x="58" y="206" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#2DD4A8" font-weight="700">  </tspan><tspan fill="#2DD4A8">PASS  12/12 TenantDO + Worker + JWKS + GO-Token tests (479 ms, 0 external deps)</tspan></text><text x="58" y="241" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#58A6FF" font-weight="700">$ </tspan><tspan fill="#E2E8F0">cd daemon-go &amp;&amp; go test -count=1 ./...</tspan></text><text x="58" y="264" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#2DD4A8" font-weight="700">  </tspan><tspan fill="#2DD4A8">ok  github.com/BlackBadHope/integrity-platform/daemon-go/cmd/integrity      (21/21 Go tests PASS)</tspan></text><text x="58" y="287" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#2DD4A8" font-weight="700">  </tspan><tspan fill="#94A3B8">ok  .../cmd/integrityd · .../internal/{evidence,gotoken,hooks,ipc,policy}   (Go 1.23, 0 external deps)</tspan></text><text x="58" y="322" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#58A6FF" font-weight="700">$ </tspan><tspan fill="#E2E8F0">node --test control-plane/tests/test_cross_language_go_e2e.mjs</tspan></text><text x="58" y="345" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#2DD4A8" font-weight="700">  </tspan><tspan fill="#2DD4A8">PASS  Cross-Language E2E: compiled Go integrity + integrityd &lt;-&gt; worker.mjs + TenantDO + Ed25519 JWKS</tspan></text>
+</svg>

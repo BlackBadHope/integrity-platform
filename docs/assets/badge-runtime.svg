@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="22" viewBox="0 0 192 22" role="img" aria-labelledby="title desc">
+  <title id="title">runtime: Go 1.23 + Node 24</title>
+  <desc id="desc">Status badge showing runtime is Go 1.23 + Node 24.</desc>
+  <clipPath id="r"><rect width="192" height="22" rx="5" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="63" height="22" fill="#1E293B"/>
+    <rect x="63" width="129" height="22" fill="#58A6FF"/>
+  </g>
+  <g font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" text-anchor="middle">
+    <text x="31.5" y="15" fill="#E2E8F0">runtime</text>
+    <text x="127.5" y="15" fill="#0B0F17">Go 1.23 + Node 24</text>
+  </g>
+</svg>
