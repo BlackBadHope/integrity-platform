@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/hero.jpg" alt="Integrity Platform 2.0" width="100%">
+  <img src="docs/assets/hero.png" alt="Integrity Platform 2.0" width="100%">
 </p>
 
 <h1 align="center">Integrity Platform 2.0</h1>
