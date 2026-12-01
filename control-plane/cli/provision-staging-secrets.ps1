@@ -7,12 +7,13 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$EnvName = "staging"
+    [string]$EnvName = "staging",
+    [string]$BaseUrl = "https://integrityharness.dev"
 )
 
 $ErrorActionPreference = "Stop"
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-$cpDir = "D:\SubnetOPS3.0\side-projects\integrity-platform\control-plane"
+$cpDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $cpDir
 
 if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) {
@@ -48,7 +49,7 @@ $jsBoot | node --input-type=module | wrangler secret put TENANT_BOOTSTRAP_SECRET
 if ($LASTEXITCODE -ne 0) { throw "wrangler secret put TENANT_BOOTSTRAP_SECRET failed" }
 
 Write-Host "=== 5. Live health & JWKS verification ===" -ForegroundColor Green
-$base = "https://integrity-control-plane-v2-staging.dirl2030.workers.dev"
+$base = $BaseUrl.TrimEnd("/")
 curl.exe -sS "$base/api/v2/health"
 Write-Host ""
 curl.exe -sS "$base/.well-known/jwks.json"

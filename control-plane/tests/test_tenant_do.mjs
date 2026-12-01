@@ -152,7 +152,7 @@ test("2. 20 concurrent Pro-plan hosts with maxHosts=3 strictly accept 3 and reje
 // -----------------------------------------------------------------------------
 test("3. 50 concurrent Ed25519 Witness notarizations on same host produce monotonic seq 1..50, unbroken chain, 0 forks", async () => {
   const { tenantDo, keyRing, wormObjects, db } = await createTestTenant();
-  const hostId = "bkmz-prod-01";
+  const hostId = "acme-prod-01";
   const t0 = performance.now();
 
   const digests = await Promise.all(
@@ -1033,8 +1033,8 @@ test("12. GET /api/v2/overview returns tenant dashboard state and enforces allow
   });
 
   tenantDo.provisionPlan({ plan_tier: "team", max_hosts: 15, subscription_id: "sub_team_99" });
-  tenantDo.upsertHost({ host_id: "bkmz-win-1", hostname: "bkmz", os: "windows", arch: "amd64" });
-  await tenantDo.notarizeWitness({ host_id: "bkmz-win-1", event_sha256: await sha256Hex("overview-witness-1") });
+  tenantDo.upsertHost({ host_id: "acme-win-01", hostname: "dev-workstation-01", os: "windows", arch: "amd64" });
+  await tenantDo.notarizeWitness({ host_id: "acme-win-01", event_sha256: await sha256Hex("overview-witness-1") });
 
   const env = {
     keyRing,
@@ -1044,12 +1044,12 @@ test("12. GET /api/v2/overview returns tenant dashboard state and enforces allow
     resolveTenantStub: () => tenantDo,
   };
 
-  // CORS preflight for production dashboard origin https://integrity.subnet.zp.ua -> 204 + allowlisted header
+  // CORS preflight for production dashboard origin https://integrityharness.dev -> 204 + allowlisted header
   const preflightProd = await handleRequest(
     new Request("https://api.integrity.dev/api/v2/overview", {
       method: "OPTIONS",
       headers: {
-        Origin: "https://integrity.subnet.zp.ua",
+        Origin: "https://integrityharness.dev",
         "Access-Control-Request-Method": "GET",
         "Access-Control-Request-Headers": "Authorization, X-Integrity-Tenant",
       },
@@ -1057,7 +1057,7 @@ test("12. GET /api/v2/overview returns tenant dashboard state and enforces allow
     env,
   );
   assert.equal(preflightProd.status, 204);
-  assert.equal(preflightProd.headers.get("Access-Control-Allow-Origin"), "https://integrity.subnet.zp.ua");
+  assert.equal(preflightProd.headers.get("Access-Control-Allow-Origin"), "https://integrityharness.dev");
   assert.match(preflightProd.headers.get("Access-Control-Allow-Methods") || "", /GET/);
   assert.equal(preflightProd.headers.get("Vary"), "Origin");
 
@@ -1101,13 +1101,13 @@ test("12. GET /api/v2/overview returns tenant dashboard state and enforces allow
       headers: {
         Authorization: `Bearer ${auditorKey.token}`,
         "X-Integrity-Tenant": "tenant-dash-01",
-        Origin: "https://integrity.subnet.zp.ua",
+        Origin: "https://integrityharness.dev",
       },
     }),
     env,
   );
   assert.equal(overviewResp.status, 200);
-  assert.equal(overviewResp.headers.get("Access-Control-Allow-Origin"), "https://integrity.subnet.zp.ua");
+  assert.equal(overviewResp.headers.get("Access-Control-Allow-Origin"), "https://integrityharness.dev");
   const overview = await overviewResp.json();
   assert.equal(overview.tenant_id, "tenant-dash-01");
   assert.equal(overview.plan.plan_tier, "team");
@@ -1115,7 +1115,7 @@ test("12. GET /api/v2/overview returns tenant dashboard state and enforces allow
   assert.equal(overview.killswitch.mode, "OPEN");
   assert.equal(overview.host_count, 1);
   assert.equal(overview.hosts.length, 1);
-  assert.equal(overview.hosts[0].host_id, "bkmz-win-1");
+  assert.equal(overview.hosts[0].host_id, "acme-win-01");
   assert.equal(overview.recent_witness.length, 1);
   assert.ok(overview.recent_audit.length >= 3);
 

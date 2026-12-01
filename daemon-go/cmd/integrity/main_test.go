@@ -1,14 +1,35 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/gotoken"
 )
+
+func TestCLIHelpAndVersionExitZero(t *testing.T) {
+	for _, flagArg := range []string{"--help", "-h", "help"} {
+		var out, errBuf bytes.Buffer
+		if rc := runCLI([]string{flagArg}, &out, &errBuf); rc != 0 {
+			t.Fatalf("runCLI(%q) rc=%d, want 0 (stderr=%s)", flagArg, rc, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "Usage:") {
+			t.Fatalf("runCLI(%q) missing Usage output: %q", flagArg, out.String())
+		}
+	}
+	var out, errBuf bytes.Buffer
+	if rc := runCLI([]string{"--version"}, &out, &errBuf); rc != 0 {
+		t.Fatalf("runCLI(--version) rc=%d, want 0", rc)
+	}
+	if !strings.Contains(out.String(), "integrity 2.0.0") {
+		t.Fatalf("unexpected version output: %q", out.String())
+	}
+}
 
 func TestMintGoTokenSendsCommandSHA256AndTenantHeaders(t *testing.T) {
 	var seenAuth, seenTenant string

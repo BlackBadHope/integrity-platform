@@ -22,41 +22,50 @@ import (
 const version = "2.0.0"
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(2)
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) < 1 {
+		printUsageTo(stderr)
+		return 2
 	}
 
-	subcmd := os.Args[1]
-	args := os.Args[2:]
+	subcmd := argv[0]
+	args := argv[1:]
 
-	var exitCode int
 	switch subcmd {
 	case "hook":
-		exitCode = runHook(args)
+		return runHook(args)
 	case "status":
-		exitCode = runStatus(args)
+		return runStatus(args)
 	case "panic":
-		exitCode = runPanic(args)
+		return runPanic(args)
 	case "evidence":
-		exitCode = runEvidence(args)
+		return runEvidence(args)
 	case "install-hooks":
-		exitCode = runInstallHooks(args)
+		return runInstallHooks(args)
 	case "go-mint":
-		exitCode = runGoMint(args)
+		return runGoMint(args)
+	case "help", "--help", "-h":
+		printUsageTo(stdout)
+		return 0
 	case "version", "--version", "-v":
-		fmt.Printf("integrity %s (thin IPC shim)\n", version)
-		exitCode = 0
+		fmt.Fprintf(stdout, "integrity %s (thin IPC shim)\n", version)
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", subcmd)
-		printUsage()
-		exitCode = 2
+		fmt.Fprintf(stderr, "unknown command: %s\n", subcmd)
+		printUsageTo(stderr)
+		return 2
 	}
-	os.Exit(exitCode)
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `Integrity Platform 2.0 — Thin Local Execution Firewall CLI (<2ms IPC shim)
+	printUsageTo(os.Stderr)
+}
+
+func printUsageTo(w io.Writer) {
+	fmt.Fprintln(w, `Integrity Platform 2.0 — Thin Local Execution Firewall CLI (<2ms IPC shim)
 
 Usage:
   integrity hook --format claude|cursor|codex|gemini|antigravity [--ipc <addr>] [--command <cmd>]
@@ -64,7 +73,8 @@ Usage:
   integrity panic [--reason <reason>] [--mode READ_ONLY|LOCKDOWN|KILL] [--ipc <addr>]
   integrity evidence [--check <name>] [--ipc <addr>] -- <command...>
   integrity install-hooks [--claude] [--cursor] [--codex] [--gemini] [--antigravity] [--all] [--home <dir>]
-  integrity go-mint --control-plane <url> --tenant <id> --token <bearer> --category <cat> [--command <cmd>] [--ttl 300]`)
+  integrity go-mint --control-plane <url> --tenant <id> --token <bearer> --category <cat> [--command <cmd>] [--ttl 300]
+  integrity version | help`)
 }
 
 type hookInput struct {

@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-Integrity Platform 2.0 is the next-generation evolution of the live v1.3 Integrity Control Plane (`integrity.subnet.zp.ua`). Building on the operational lessons of v1.3's lightweight Cloudflare KV architecture, Platform 2.0 introduces a **linearizable, cryptographically verifiable, zero-backdoor enterprise architecture** engineered for high-concurrency fleets and independent third-party auditability:
+Integrity Platform 2.0 is the next-generation evolution of the live v1.3 Integrity Control Plane (`integrityharness.dev`). Building on the operational lessons of v1.3's lightweight Cloudflare KV architecture, Platform 2.0 introduces a **linearizable, cryptographically verifiable, zero-backdoor enterprise architecture** engineered for high-concurrency fleets and independent third-party auditability:
 
 1. **Per-Tenant SQLite Durable Objects (`TenantDO`)** store all mutable control-plane state with single-writer ACID serializability, deterministic per-tenant plan quotas (`plan_tier` & `max_hosts`), and strictly monotonic per-host Witness hash chains.
 2. **Asymmetric Ed25519 Witness & GO-Token Cryptography (`/.well-known/jwks.json`)** enables offline third-party auditors and endpoint daemons to verify Witness receipts and single-use JIT GO-Tokens using only public JWKS keys—zero shared secrets required.
@@ -65,9 +65,9 @@ flowchart LR
 
 ## Evolution from v1.3 KV Prototype to Platform 2.0 ACID Architecture
 
-The live `v1.3` release on `integrity.subnet.zp.ua` validated the core Integrity workflow on Cloudflare Workers + KV for individual operators and small teams. Platform 2.0 evolves each architectural layer to support concurrent enterprise fleets and independent compliance audits:
+The live `v1.3` release on `integrityharness.dev` validated the core Integrity workflow on Cloudflare Workers + KV for individual operators and small teams. Platform 2.0 evolves each architectural layer to support concurrent enterprise fleets and independent compliance audits:
 
-| Capability | v1.3 KV Prototype (`integrity.subnet.zp.ua`) | Platform 2.0 ACID Architecture (`TenantDO` + Ed25519 + `integrityd`) |
+| Capability | v1.3 KV Prototype (`integrityharness.dev`) | Platform 2.0 ACID Architecture (`TenantDO` + Ed25519 + `integrityd`) |
 | :--- | :--- | :--- |
 | **Control-plane storage** | Cloudflare KV key-value documents (designed for lightweight low-concurrency state) | **Per-tenant Cloudflare Durable Object with embedded SQLite (`new_sqlite_classes`)** providing single-writer ACID transactions |
 | **Concurrent host registration** | Document-level KV updates suited to periodic single-host heartbeats | **Row-level `hosts` table inside `transactionSync`** — verified 500/500 concurrent heartbeats persisted with 0% loss |
@@ -127,4 +127,4 @@ Each tenant maps deterministically to a dedicated Durable Object instance (`env.
 | `POST /api/v2/go/verify-nonce` | Bearer (`tenant_owner` / `operator` / `daemon`, `go:verify`) | Persistent single-use JIT GO-Token nonce consumption (`409` on replay) |
 | `GET /api/v2/audit/export` | Bearer (`tenant_owner` / `auditor`, `audit:export`) | Streaming SIEM-ready OCSF v1.3 `application/x-ndjson` export |
 
-All HTTP responses enforce `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, and `Referrer-Policy: no-referrer`. Strict allowlisted CORS (`https://integrity.subnet.zp.ua`, `http://localhost:*`, and `OPTIONS` preflight) enables direct dashboard integration without wildcard exposure.
+All HTTP responses enforce `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, and `Referrer-Policy: no-referrer`. Strict allowlisted CORS (`https://integrityharness.dev`, `http://localhost:*`, and `OPTIONS` preflight) enables direct dashboard integration without wildcard exposure.

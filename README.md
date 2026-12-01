@@ -30,7 +30,7 @@ integrity-platform/
 │       ├── gotoken/              # Offline Ed25519 JWS GO-Token verification & remote nonce consumption
 │       ├── policy/               # Unified policy engine & canonical secret redaction
 │       ├── evidence/             # Sub-millisecond .git/index + HEAD SHA-256 evidence digest cache
-│       └── shipper/              # Background heartbeat, Witness, and event shippers
+│       └── hooks/                # Cross-IDE PreToolUse hook installer (Claude, Cursor, Codex, Gemini, Antigravity)
 ├── .github/workflows/ci.yml      # Node 24 stress suite + Go 1.23 race tests + static cross-platform builds
 ├── ARCHITECTURE.md               # Evolution from v1.3 KV Prototype to Platform 2.0 ACID Architecture
 └── README.md
@@ -60,7 +60,7 @@ node --test control-plane/tests/test_tenant_do.mjs
 | **Persistent JIT GO-Token nonce replay guard** | Survives Durable Object eviction/restart: 1st use `200`, 2nd use `409 NONCE_REPLAY_DETECTED` |
 | **JIT GO-Token issuance + offline Ed25519 verify + nonce replay** | `POST /api/v2/go/issue` mints `IGOT+jwt` verifiable offline via `/.well-known/jwks.json`; `verify-nonce` 1st `200` / 2nd `409` |
 | **Per-tenant billing plan quota override & suspension** | `POST /api/v2/billing/provision` enforces `max_hosts=2` over global `DEFAULT_MAX_HOSTS=25` and blocks new hosts with `403 TENANT_SUSPENDED` when suspended |
-| **Tenant overview + strict allowlisted CORS** | `GET /api/v2/overview` returns tenant posture; `OPTIONS` preflight allows `https://integrity.subnet.zp.ua` and `http://localhost:*` while rejecting unallowlisted origins (`403`) |
+| **Tenant overview + strict allowlisted CORS** | `GET /api/v2/overview` returns tenant posture; `OPTIONS` preflight allows `https://integrityharness.dev` and `http://localhost:*` while rejecting unallowlisted origins (`403`) |
 | **Tighten-only Killswitch CAS + zero vendor backdoor** | Vendor override `403`, agent loosen `403`, verified owner loosen `200`, 520+ OCSF NDJSON audit events streamed without truncation |
 
 ## Offline Third-Party Witness Verification
@@ -82,13 +82,14 @@ node control-plane/cli/integrity-verify.mjs \
 
 ## Endpoint Daemon & IDE Hook Integration (`daemon-go`)
 
+### Linux / macOS (`bash`)
+
 ```bash
 cd daemon-go
 go test -v ./...
-go build -o bin/integrityd ./cmd/integrityd
-go build -o bin/integrity ./cmd/integrity
+mkdir -p bin && go build -o bin/ ./cmd/integrityd ./cmd/integrity
 
-# Start endpoint daemon (Unix Domain Socket on Linux/macOS; authenticated-loopback on Windows)
+# Start endpoint daemon (Unix Domain Socket on Linux/macOS)
 ./bin/integrityd --tenant tenant-acme-prod
 
 # Thin <2ms IDE PreToolUse hook shim
@@ -96,6 +97,22 @@ echo '{"command":"terraform apply plan.out"}' | ./bin/integrity hook --format cl
 ./bin/integrity status
 ./bin/integrity evidence --check unit-tests -- go test ./...
 ./bin/integrity panic --reason "suspicious_exfiltration_detected"
+```
+
+### Windows (`pwsh 7`)
+
+```powershell
+Set-Location daemon-go
+go test -v ./...
+New-Item -ItemType Directory -Force -Path bin | Out-Null
+go build -o bin\ .\cmd\integrityd .\cmd\integrity
+
+# Start endpoint daemon (authenticated-loopback IPC on Windows)
+.\bin\integrityd.exe --tenant tenant-acme-prod
+
+# Thin <2ms IDE PreToolUse hook shim
+'{"command":"terraform apply plan.out"}' | .\bin\integrity.exe hook --format claude
+.\bin\integrity.exe --help
 ```
 
 ## Architecture & Evolution Deep Dive
