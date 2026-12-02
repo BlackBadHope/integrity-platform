@@ -1,13 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="237" height="22" viewBox="0 0 237 22" role="img" aria-labelledby="title desc">
-  <title id="title">tests: 34 passing (Go + Node E2E)</title>
-  <desc id="desc">Status badge showing tests is 34 passing (Go + Node E2E).</desc>
-  <clipPath id="r"><rect width="237" height="22" rx="5" fill="#fff"/></clipPath>
-  <g clip-path="url(#r)">
-    <rect width="50" height="22" fill="#1E293B"/>
-    <rect x="50" width="187" height="22" fill="#2DD4A8"/>
-  </g>
-  <g font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" text-anchor="middle">
-    <text x="25.0" y="15" fill="#E2E8F0">tests</text>
-    <text x="143.5" y="15" fill="#0B0F17">34 passing (Go + Node E2E)</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="227" height="24" viewBox="0 0 227 24" role="img" aria-label="Tests: 34 passing (Go + Node)">
+  <rect x="0.5" y="0.5" width="226" height="23" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="56" y="1" width="170" height="22" rx="5" fill="#0d1117"/>
+  <rect x="56" y="1" width="6" height="22" fill="#0d1117"/>
+  <line x1="56" y1="1" x2="56" y2="23" stroke="#30363d" stroke-width="1"/>
+  <text x="28.0" y="16" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#9198a1">Tests</text>
+  <text x="141.5" y="16" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#3fb950">34 passing (Go + Node)</text>
 </svg>

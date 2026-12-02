@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="docs/assets/hero.png" alt="Integrity Platform 2.0" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+    <img src="docs/assets/hero-light.svg" alt="Integrity Platform 2.0" width="100%">
+  </picture>
 </p>
 
 <h1 align="center">Integrity Platform 2.0</h1>
@@ -55,6 +59,7 @@ cd .. && node --test control-plane/tests/test_cross_language_go_e2e.mjs
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/demo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/demo-light.svg">
     <img src="docs/assets/demo-light.svg" alt="Integrity Platform 2.0 verified Node 24 stress benchmark, Go daemon test suite, and cross-language E2E output" width="100%">
   </picture>
 </p>
@@ -66,6 +71,7 @@ cd .. && node --test control-plane/tests/test_cross_language_go_e2e.mjs
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
     <img src="docs/assets/architecture-light.svg" alt="Integrity Platform 2.0 five-stage execution firewall and Ed25519 witness architecture diagram" width="100%">
   </picture>
 </p>

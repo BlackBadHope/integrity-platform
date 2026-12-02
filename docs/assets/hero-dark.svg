@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 400" role="img" aria-label="Integrity Platform 2.0 — Local Go Execution Firewall and Offline Ed25519 JWKS Witness">
+  <defs>
+    <pattern id="ip-grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#21262d" opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <rect width="1160" height="400" fill="#0d1117"/>
+  <rect x="16" y="16" width="1128" height="368" rx="16" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="17" y="17" width="1126" height="366" rx="15" fill="url(#ip-grid-dark)"/>
+
+  <!-- Left Editorial Column -->
+  <rect x="44" y="48" width="42" height="42" rx="10" fill="rgba(88,166,255,0.12)" stroke="rgba(88,166,255,0.38)" stroke-width="1"/><path d="M 65.0 56.0 L 77.0 61.0 V 71.0 C 77.0 77.5 65.0 81.5 65.0 81.5 C 65.0 81.5 53.0 77.5 53.0 71.0 V 61.0 Z" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-linejoin="round"/><line x1="60.0" y1="66.0" x2="70.0" y2="66.0" stroke="#58a6ff" stroke-width="1.5" stroke-linecap="round"/><line x1="60.0" y1="70.5" x2="68.0" y2="70.5" stroke="#58a6ff" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="102" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" letter-spacing="-0.02em" fill="#f0f6fc">Integrity Platform 2.0</text>
+  <text x="102" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#58a6ff">Execution Firewall · TenantDO SQLite · Ed25519 Witness</text>
+
+  <text x="44" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1">Sub-2ms local Go execution firewall (integrityd), single-use</text>
+  <text x="44" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1">Ed25519 JIT GO-Tokens, and linearizable Durable Object state.</text>
+  <text x="44" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#6e7681">Zero vendor backdoor · 500/500 heartbeats · Offline JWKS audit</text>
+
+  <rect x="44" y="212" width="148" height="24" rx="6" fill="rgba(88,166,255,0.12)" stroke="rgba(88,166,255,0.38)" stroke-width="1"/><text x="118.0" y="228.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#58a6ff">Go 1.23 + Node 24</text>
+  <rect x="202" y="212" width="124" height="24" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="1"/><text x="264.0" y="228.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#9198a1">0 runtime deps</text>
+  <rect x="336" y="212" width="136" height="24" rx="6" fill="rgba(63,185,80,0.12)" stroke="rgba(63,185,80,0.35)" stroke-width="1"/><text x="404.0" y="228.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#3fb950">34 tests passing</text>
+
+  <!-- Quick Verify Command Box -->
+  <rect x="44" y="256" width="484" height="104" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="62" y="280" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#6e7681"># Verify 34 hermetic tests (21 Go + 13 Node 24)</text>
+  <text x="62" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#58a6ff">$</text>
+  <text x="76" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#f0f6fc">node --test control-plane/tests/test_tenant_do.mjs</text>
+  <text x="62" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#58a6ff">$</text>
+  <text x="76" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#f0f6fc">(cd daemon-go &amp;&amp; go test -v ./...)</text>
+  <text x="62" y="346" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#58a6ff">$</text>
+  <text x="76" y="346" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#f0f6fc">node --test control-plane/tests/test_cross_language_go_e2e.mjs</text>
+
+  <!-- Right Structured Policy Gate + Witness Proof -->
+  <rect x="552" y="40" width="564" height="320" rx="12" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <line x1="552" y1="78" x2="1116" y2="78" stroke="#30363d" stroke-width="1"/>
+  <text x="572" y="63" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#9198a1">integrityd · policy gate &amp; offline witness</text>
+  <rect x="1012" y="48" width="84" height="22" rx="6" fill="rgba(88,166,255,0.12)" stroke="rgba(88,166,255,0.38)" stroke-width="1"/><text x="1054.0" y="62.9" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0" font-weight="600" fill="#58a6ff">IPC &lt;2ms</text>
+
+  <!-- Block Proof -->
+  <text x="572" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#f0f6fc">PreToolUse Execution Firewall</text>
+  <text x="572" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#6e7681">$ echo &apos;{"command":"terraform apply plan.out"}&apos; | integrity hook</text>
+  <rect x="572" y="134" width="62" height="22" rx="6" fill="rgba(248,81,73,0.12)" stroke="rgba(248,81,73,0.35)" stroke-width="1"/><text x="603.0" y="148.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0" font-weight="600" fill="#f85149">BLOCK</text>
+  <text x="646" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#f0f6fc">Requires Ed25519 JIT GO-Token (IGOT+jwt)</text>
+  <text x="572" y="176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9198a1">Killswitch CAS: tighten-only (OPEN -&gt; KILL); vendor override 403.</text>
+  <text x="572" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9198a1">Single-use nonce guard persists across DO restarts (409 replay).</text>
+
+  <line x1="572" y1="214" x2="1096" y2="214" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Offline Verify Proof -->
+  <text x="572" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#f0f6fc">Offline Third-Party Ed25519 JWKS Witness</text>
+  <text x="572" y="258" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#6e7681">$ node control-plane/cli/integrity-verify.mjs --chain host.json</text>
+  <rect x="572" y="272" width="56" height="22" rx="6" fill="rgba(63,185,80,0.12)" stroke="rgba(63,185,80,0.35)" stroke-width="1"/><text x="600.0" y="286.9" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0" font-weight="600" fill="#3fb950">PASS</text>
+  <text x="640" y="287" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#f0f6fc">50/50 monotonic receipts · 0 forks · offline JWKS</text>
+  <text x="572" y="314" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9198a1">TenantDO SQLite: 500/500 concurrent heartbeats, 0% loss.</text>
+  <text x="572" y="334" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9198a1">1-byte tamper detection fails immediately with exit 1.</text>
+</svg>
