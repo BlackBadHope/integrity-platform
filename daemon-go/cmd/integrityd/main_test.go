@@ -59,6 +59,8 @@ func TestHookEnforcesRealEd25519GoTokenAndSingleUseNonce(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	t.Setenv("INTEGRITY_NONCE_STORE_PATH", filepath.Join(t.TempDir(), "nonces.json"))
+	t.Setenv("INTEGRITY_ALLOW_INSECURE_LOOPBACK_JWKS", "1")
 	d, err := NewDaemon("tenant-acme-prod", ts.URL, "intg_v2_test_daemon_token", "", "")
 	if err != nil {
 		t.Fatalf("NewDaemon failed: %v", err)

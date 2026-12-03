@@ -26,7 +26,7 @@ import (
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/policy"
 )
 
-const daemonVersion = "2.0.0"
+const daemonVersion = "2.0.0-alpha.2"
 
 // LocalEvent represents an immutable security telemetry event on the daemon event bus.
 type LocalEvent struct {
@@ -129,12 +129,26 @@ type Daemon struct {
 	bearerToken            string
 	hostID                 string
 	lastSyncAt             time.Time
-	leaseTTL               time.Duration
-	cloudKillswitchVersion int64
-	localPanicActive       bool
+	leaseTTL                  time.Duration
+	cloudKillswitchVersion    int64
+	localPanicActive          bool
+	allowInsecureLoopbackJWKS bool
 }
 
 func NewDaemon(tenantID, controlPlane, bearerToken, policyPath, jwksPath string) (*Daemon, error) {
+	noncePath := gotoken.DefaultNonceStorePath()
+	if envVal, exists := os.LookupEnv("INTEGRITY_NONCE_STORE_PATH"); exists {
+		noncePath = strings.TrimSpace(envVal)
+	}
+	allowLoopback := strings.EqualFold(strings.TrimSpace(os.Getenv("INTEGRITY_ALLOW_INSECURE_LOOPBACK_JWKS")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("INTEGRITY_ALLOW_INSECURE_LOOPBACK_JWKS")), "true")
+	return NewDaemonWithOptions(tenantID, controlPlane, bearerToken, policyPath, jwksPath, noncePath, allowLoopback)
+}
+
+func NewDaemonWithOptions(
+	tenantID, controlPlane, bearerToken, policyPath, jwksPath, nonceStorePath string,
+	allowInsecureLoopbackJWKS bool,
+) (*Daemon, error) {
 	bundle := policy.DefaultEnterpriseBundle(tenantID)
 	if policyPath != "" {
 		raw, err := os.ReadFile(policyPath)
@@ -159,6 +173,14 @@ func NewDaemon(tenantID, controlPlane, bearerToken, policyPath, jwksPath string)
 	cleanToken := strings.TrimSpace(bearerToken)
 	httpClient := &http.Client{Timeout: 4 * time.Second}
 
+	verifier, err := gotoken.NewVerifierWithOptions(keys, cleanCP, cleanToken, httpClient, gotoken.VerifierOptions{
+		NonceStorePath:            nonceStorePath,
+		AllowInsecureLoopbackJWKS: allowInsecureLoopbackJWKS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize GO-Token verifier: %w", err)
+	}
+
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "unknown-host"
@@ -171,17 +193,18 @@ func NewDaemon(tenantID, controlPlane, bearerToken, policyPath, jwksPath string)
 
 	now := time.Now().UTC()
 	return &Daemon{
-		bundle:       bundle,
-		evidence:     evidence.NewCache(),
-		bus:          NewEventBus(1024),
-		keys:         keys,
-		verifier:     gotoken.NewVerifier(keys, cleanCP, cleanToken, httpClient),
-		startedAt:    now,
-		controlPlane: cleanCP,
-		bearerToken:  cleanToken,
-		hostID:       hostname,
-		lastSyncAt:   now,
-		leaseTTL:     leaseTTL,
+		bundle:                    bundle,
+		evidence:                  evidence.NewCache(),
+		bus:                       NewEventBus(1024),
+		keys:                      keys,
+		verifier:                  verifier,
+		startedAt:                 now,
+		controlPlane:              cleanCP,
+		bearerToken:               cleanToken,
+		hostID:                    hostname,
+		lastSyncAt:                now,
+		leaseTTL:                  leaseTTL,
+		allowInsecureLoopbackJWKS: allowInsecureLoopbackJWKS,
 	}, nil
 }
 
@@ -415,7 +438,7 @@ func (d *Daemon) runCloudSyncLoop(ctx context.Context) {
 		return
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	_ = d.keys.LoadJWKSFromURL(ctx, client, d.controlPlane+"/.well-known/jwks.json")
+	_ = d.keys.LoadJWKSFromURLWithOptions(ctx, client, d.controlPlane+"/.well-known/jwks.json", d.allowInsecureLoopbackJWKS)
 	d.syncKillswitchOnce(ctx, client)
 
 	ticker := time.NewTicker(15 * time.Second)
@@ -669,10 +692,14 @@ func main() {
 	jwksPath := flag.String("jwks", os.Getenv("INTEGRITY_JWKS_PATH"), "optional path to Ed25519 JWKS JSON file")
 	controlPlane := flag.String("control-plane", os.Getenv("INTEGRITY_CONTROL_PLANE_URL"), "Cloudflare Workers control-plane base URL")
 	token := flag.String("token", os.Getenv("INTEGRITY_DAEMON_TOKEN"), "scoped daemon bearer token")
+	defaultAllowLoopback := strings.EqualFold(strings.TrimSpace(os.Getenv("INTEGRITY_ALLOW_INSECURE_LOOPBACK_JWKS")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("INTEGRITY_ALLOW_INSECURE_LOOPBACK_JWKS")), "true")
+	nonceStore := flag.String("nonce-store", gotoken.DefaultNonceStorePath(), "path to persistent GO-Token nonce replay store (empty disables disk persistence)")
+	allowInsecureLoopback := flag.Bool("allow-insecure-loopback-jwks", defaultAllowLoopback, "allow plaintext http:// JWKS only for 127.0.0.1/localhost testing")
 	leaseTTL := flag.Duration("lease-ttl", 300*time.Second, "offline control-plane sync lease TTL before tightening to READ_ONLY")
 	flag.Parse()
 
-	daemon, err := NewDaemon(*tenantID, *controlPlane, *token, *policyPath, *jwksPath)
+	daemon, err := NewDaemonWithOptions(*tenantID, *controlPlane, *token, *policyPath, *jwksPath, *nonceStore, *allowInsecureLoopback)
 	if err != nil {
 		log.Fatalf("integrityd startup failed: %v", err)
 	}

@@ -213,3 +213,11 @@ Part of the **[Integrity Harness](https://integrityharness.dev)** open-source su
 | **[BlackBadHope/integrity-platform](https://github.com/BlackBadHope/integrity-platform)** *(this repo)* | **Local `<2ms` Go execution firewall, Ed25519 JIT GO-Tokens, and linearizable SQLite DO Witness control plane** |
 | **[BlackBadHope/neon-studio](https://github.com/BlackBadHope/neon-studio)** | Unified fail-closed local Gemini Harness Pack with CAS edits, Scoped GO-Gate, 3-stage cross-review & P0 ledger |
 | **[BlackBadHope/integrity-landing](https://github.com/BlackBadHope/integrity-landing)** | Public control-plane portal & documentation site at [integrityharness.dev](https://integrityharness.dev) |
+
+---
+
+## License & Security
+
+- **License:** [MIT License](./LICENSE) — Copyright (c) 2026 BlackBadHope.
+- **Security Policy:** See [SECURITY.md](./SECURITY.md) for coordinated vulnerability disclosure and cryptographic invariants.
+- **Independent Open-Source Project:** Integrity Platform is an independent open-source project by BlackBadHope and is not affiliated with, endorsed by, or sponsored by Cloudflare, Anthropic, OpenAI, Google, Cursor, or any other third-party vendor. All third-party product names and trademarks remain the property of their respective owners.

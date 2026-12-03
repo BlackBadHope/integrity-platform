@@ -25,7 +25,6 @@ const BASE_SECURITY_HEADERS = Object.freeze({
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   "https://integrityharness.dev",
   "https://www.integrityharness.dev",
-  "https://integrity.subnet.zp.ua",
 ]);
 const LOCALHOST_ORIGIN_RE = /^http:\/\/localhost(?::\d{1,5})?$/;
 
@@ -122,12 +121,68 @@ function doRequest(tenantId, path, init = {}) {
   return new Request(`https://do.internal${path}`, { ...init, headers });
 }
 
-function extractTenantId(request) {
-  const header = request.headers.get("X-Integrity-Tenant");
-  if (header && /^[a-zA-Z0-9._-]{2,64}$/.test(header)) {
-    return header;
+const TENANT_ID_RE = /^[a-zA-Z0-9._-]{2,64}$/;
+
+function resolveTenantId(request) {
+  const raw = request.headers.get("X-Integrity-Tenant");
+  if (raw === null) {
+    return { ok: true, tenantId: "default", explicit: false };
   }
-  return "default";
+  const trimmed = raw.trim();
+  if (!TENANT_ID_RE.test(trimmed)) {
+    return {
+      ok: false,
+      response: json(400, {
+        error: "INVALID_TENANT_ID",
+        message: "X-Integrity-Tenant must be 2..64 characters matching [a-zA-Z0-9._-]",
+      }),
+    };
+  }
+  return { ok: true, tenantId: trimmed, explicit: true };
+}
+
+function isKnownAuthenticatedRoute(method, path) {
+  if (method === "POST" && path === "/api/v2/hosts/heartbeat") return true;
+  if (method === "GET" && path === "/api/v2/hosts") return true;
+  if (method === "DELETE" && path.startsWith("/api/v2/hosts/") && path.length > "/api/v2/hosts/".length) return true;
+  if (method === "POST" && path === "/api/v2/witness/notarize") return true;
+  if ((method === "GET" || method === "POST") && path === "/api/v2/killswitch") return true;
+  if ((method === "GET" || method === "POST") && path === "/api/v2/keys") return true;
+  if (method === "DELETE" && path.startsWith("/api/v2/keys/") && path.length > "/api/v2/keys/".length) return true;
+  if (method === "GET" && path === "/api/v2/overview") return true;
+  if (method === "POST" && (path === "/api/v2/go/issue" || path === "/api/v2/go/verify-nonce")) return true;
+  if (method === "GET" && path === "/api/v2/audit/export") return true;
+  return false;
+}
+
+async function checkTenantRateLimit(stub, tenantId, clientIp, env) {
+  const capacity = Number(env.RATE_LIMIT_CAPACITY || 120);
+  const refillPerSec = Number(env.RATE_LIMIT_REFILL_PER_SEC || 20);
+  const rlResp = await stub.fetch(
+    doRequest(tenantId, "/internal/rate-limit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bucketKey: `ip:${clientIp}:tenant:${tenantId}`,
+        capacity,
+        refillPerSec,
+        cost: 1,
+      }),
+    }),
+  );
+  const rl = await rlResp.json();
+  if (!rl.allowed) {
+    return json(
+      429,
+      {
+        error: "RATE_LIMIT_EXCEEDED",
+        message: "Too many requests for this client/tenant",
+        retry_after_seconds: rl.retryAfterSec,
+      },
+      { "Retry-After": String(rl.retryAfterSec) },
+    );
+  }
+  return null;
 }
 
 function extractBearerToken(request) {
@@ -245,39 +300,15 @@ async function handleRequestInner(request, env) {
     });
   }
 
-  const tenantId = extractTenantId(request);
-  const stub = getTenantStub(env, tenantId);
+  // 2b. Validate tenant header format BEFORE ever instantiating a Durable Object
+  const tenant = resolveTenantId(request);
+  if (!tenant.ok) {
+    return tenant.response;
+  }
+  const tenantId = tenant.tenantId;
   const clientIp = extractClientIp(request);
 
-  // 3. Per-IP and per-tenant token-bucket rate limiting inside TenantDO SQLite
-  const capacity = Number(env.RATE_LIMIT_CAPACITY || 120);
-  const refillPerSec = Number(env.RATE_LIMIT_REFILL_PER_SEC || 20);
-  const rlResp = await stub.fetch(
-    doRequest(tenantId, "/internal/rate-limit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        bucketKey: `ip:${clientIp}:tenant:${tenantId}`,
-        capacity,
-        refillPerSec,
-        cost: 1,
-      }),
-    }),
-  );
-  const rl = await rlResp.json();
-  if (!rl.allowed) {
-    return json(
-      429,
-      {
-        error: "RATE_LIMIT_EXCEEDED",
-        message: "Too many requests for this client/tenant",
-        retry_after_seconds: rl.retryAfterSec,
-      },
-      { "Retry-After": String(rl.retryAfterSec) },
-    );
-  }
-
-  // 3b. Strictly one-time first-boot tenant_owner bootstrap (permanently closes once ANY key exists)
+  // 3a. Strictly one-time first-boot tenant_owner bootstrap (verify secret BEFORE DO instantiation)
   if (method === "POST" && path === "/api/v2/tenants/bootstrap") {
     const expectedSecret = typeof env.TENANT_BOOTSTRAP_SECRET === "string" ? env.TENANT_BOOTSTRAP_SECRET.trim() : "";
     if (!expectedSecret) {
@@ -287,9 +318,12 @@ async function handleRequestInner(request, env) {
     if (!providedSecret || !timingSafeEqualString(providedSecret, expectedSecret)) {
       return json(401, { error: "UNAUTHORIZED", message: "Invalid bootstrap secret" });
     }
-    if (!request.headers.get("X-Integrity-Tenant")) {
+    if (!tenant.explicit) {
       return json(400, { error: "TENANT_REQUIRED", message: "Explicit X-Integrity-Tenant header is required for bootstrap" });
     }
+    const stub = getTenantStub(env, tenantId);
+    const limited = await checkTenantRateLimit(stub, tenantId, clientIp, env);
+    if (limited) return limited;
     const body = await request.json().catch(() => ({}));
     const resp = await stub.fetch(
       doRequest(tenantId, "/internal/bootstrap", {
@@ -301,7 +335,7 @@ async function handleRequestInner(request, env) {
     return withSecurityHeaders(resp);
   }
 
-  // 3c. Billing Bridge plan provisioning / suspension (protected by BILLING_BRIDGE_SECRET or TENANT_BOOTSTRAP_SECRET)
+  // 3b. Billing Bridge plan provisioning / suspension (verify secret BEFORE DO instantiation)
   if (method === "POST" && path === "/api/v2/billing/provision") {
     const billingSecret = typeof env.BILLING_BRIDGE_SECRET === "string" ? env.BILLING_BRIDGE_SECRET.trim() : "";
     const bootstrapSecret = typeof env.TENANT_BOOTSTRAP_SECRET === "string" ? env.TENANT_BOOTSTRAP_SECRET.trim() : "";
@@ -317,7 +351,7 @@ async function handleRequestInner(request, env) {
     if (!matched) {
       return json(401, { error: "UNAUTHORIZED", message: "Invalid billing provisioning secret" });
     }
-    if (!request.headers.get("X-Integrity-Tenant")) {
+    if (!tenant.explicit) {
       return json(400, {
         error: "TENANT_REQUIRED",
         message: "Explicit X-Integrity-Tenant header is required for billing provisioning",
@@ -327,6 +361,9 @@ async function handleRequestInner(request, env) {
     if (!body || typeof body !== "object") {
       return json(400, { error: "BAD_REQUEST", message: "Valid JSON body is required" });
     }
+    const stub = getTenantStub(env, tenantId);
+    const limited = await checkTenantRateLimit(stub, tenantId, clientIp, env);
+    if (limited) return limited;
     const resp = await stub.fetch(
       doRequest(tenantId, "/internal/billing/provision", {
         method: "POST",
@@ -343,11 +380,20 @@ async function handleRequestInner(request, env) {
     return withSecurityHeaders(resp);
   }
 
-  // 4. Authenticate Bearer token against TenantDO subkeys
+  // 3c. Reject unknown routes and unauthenticated requests BEFORE spawning arbitrary TenantDO instances
+  if (!isKnownAuthenticatedRoute(method, path)) {
+    return json(404, { error: "NOT_FOUND", message: `Route not found: ${method} ${path}` });
+  }
+
   const rawToken = extractBearerToken(request);
   if (!rawToken) {
     return json(401, { error: "UNAUTHORIZED", message: "Missing Bearer token" });
   }
+
+  // 4. Resolve TenantDO, apply per-IP/tenant SQLite token-bucket rate limit, and verify Bearer subkey
+  const stub = getTenantStub(env, tenantId);
+  const limited = await checkTenantRateLimit(stub, tenantId, clientIp, env);
+  if (limited) return limited;
   const authResp = await stub.fetch(
     doRequest(tenantId, "/internal/auth", {
       method: "POST",

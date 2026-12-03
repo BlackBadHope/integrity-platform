@@ -11,11 +11,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// DefaultMaxConsumedNonces caps the bounded nonce replay store to prevent memory/disk DoS.
+	DefaultMaxConsumedNonces = 10000
+	// DefaultJWKSRefreshCooldown rate-limits unknown-kid JWKS network fetches.
+	DefaultJWKSRefreshCooldown = 30 * time.Second
 )
 
 // JWK represents an Ed25519 public key entry from `GET /.well-known/jwks.json`.
@@ -117,16 +128,76 @@ func (kr *KeyRing) LoadJWKSFile(path string) error {
 	return kr.LoadJWKSBytes(raw)
 }
 
-// LoadJWKSFromURL fetches and loads public Ed25519 keys from `/.well-known/jwks.json`.
-func (kr *KeyRing) LoadJWKSFromURL(ctx context.Context, client *http.Client, jwksURL string) error {
-	if client == nil {
-		client = &http.Client{Timeout: 4 * time.Second}
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
 	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateJWKSURL enforces HTTPS for JWKS discovery to prevent MITM key injection.
+// Plaintext HTTP is rejected unless allowInsecureLoopback is explicitly true AND the host is loopback.
+func ValidateJWKSURL(jwksURL string, allowInsecureLoopback bool) error {
+	trimmed := strings.TrimSpace(jwksURL)
+	if trimmed == "" {
+		return errors.New("JWKS URL is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid JWKS URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := parsed.Hostname()
+	if host == "" {
+		return errors.New("JWKS URL missing host")
+	}
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" && allowInsecureLoopback && isLoopbackHost(host) {
+		return nil
+	}
+	return fmt.Errorf("refusing insecure JWKS URL %q: https:// scheme is required", trimmed)
+}
+
+// LoadJWKSFromURL fetches and loads public Ed25519 keys from an HTTPS `/.well-known/jwks.json` endpoint.
+func (kr *KeyRing) LoadJWKSFromURL(ctx context.Context, client *http.Client, jwksURL string) error {
+	return kr.LoadJWKSFromURLWithOptions(ctx, client, jwksURL, false)
+}
+
+// LoadJWKSFromURLWithOptions fetches and loads public Ed25519 keys from `/.well-known/jwks.json`,
+// enforcing HTTPS unless allowInsecureLoopback is explicitly enabled for local loopback tests.
+func (kr *KeyRing) LoadJWKSFromURLWithOptions(ctx context.Context, client *http.Client, jwksURL string, allowInsecureLoopback bool) error {
+	if err := ValidateJWKSURL(jwksURL, allowInsecureLoopback); err != nil {
+		return err
+	}
+	var safeClient http.Client
+	if client == nil {
+		safeClient = http.Client{Timeout: 4 * time.Second}
+	} else {
+		safeClient = *client
+	}
+	origRedirect := safeClient.CheckRedirect
+	safeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := ValidateJWKSURL(req.URL.String(), allowInsecureLoopback); err != nil {
+			return fmt.Errorf("blocked JWKS redirect: %w", err)
+		}
+		if origRedirect != nil {
+			return origRedirect(req, via)
+		}
+		if len(via) >= 5 {
+			return errors.New("stopped after 5 JWKS redirects")
+		}
+		return nil
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := client.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -212,32 +283,253 @@ func CommandSHA256(command string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// DefaultNonceStorePath returns the default per-user persistent nonce replay store path.
+func DefaultNonceStorePath() string {
+	if env := strings.TrimSpace(os.Getenv("INTEGRITY_NONCE_STORE_PATH")); env != "" {
+		return env
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "integrityd", "consumed_nonces.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".integrity", "state", "consumed_nonces.json")
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		return filepath.Join(cacheDir, "integrityd", "consumed_nonces.json")
+	}
+	return filepath.Join(os.TempDir(), "integrityd-consumed-nonces.json")
+}
+
+// VerifierOptions configures persistent nonce replay protection and JWKS fetch hardening.
+type VerifierOptions struct {
+	NonceStorePath            string
+	MaxConsumedNonces         int
+	AllowInsecureLoopbackJWKS bool
+	JWKSRefreshCooldown       time.Duration
+}
+
+type persistedNonceStore struct {
+	Version int              `json:"version"`
+	Nonces  map[string]int64 `json:"nonces"`
+}
+
 // Verifier performs fail-closed Ed25519 signature verification and single-use nonce consumption.
 type Verifier struct {
-	keys         *KeyRing
-	controlPlane string
-	bearerToken  string
-	client       *http.Client
+	keys                      *KeyRing
+	controlPlane              string
+	bearerToken               string
+	client                    *http.Client
+	allowInsecureLoopbackJWKS bool
+	jwksRefreshCooldown       time.Duration
+	nonceStorePath            string
+	maxConsumedNonces         int
 
-	mu       sync.Mutex
-	consumed map[string]time.Time
+	mu              sync.Mutex
+	consumed        map[string]time.Time
+	lastJWKSRefresh time.Time
 }
 
 // NewVerifier creates a JIT GO-Token verifier backed by a public JWKS keyring and optional TenantDO control plane.
 func NewVerifier(keys *KeyRing, controlPlane, bearerToken string, client *http.Client) *Verifier {
+	v, _ := NewVerifierWithOptions(keys, controlPlane, bearerToken, client, VerifierOptions{})
+	return v
+}
+
+// NewVerifierWithOptions creates a hardened JIT GO-Token verifier with optional persistent nonce storage,
+// strict max-entries cap, HTTPS-pinned JWKS enforcement, and unknown-kid refresh rate limiting.
+func NewVerifierWithOptions(
+	keys *KeyRing,
+	controlPlane string,
+	bearerToken string,
+	client *http.Client,
+	opts VerifierOptions,
+) (*Verifier, error) {
 	if keys == nil {
 		keys = NewKeyRing()
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 4 * time.Second}
 	}
-	return &Verifier{
-		keys:         keys,
-		controlPlane: strings.TrimRight(strings.TrimSpace(controlPlane), "/"),
-		bearerToken:  strings.TrimSpace(bearerToken),
-		client:       client,
-		consumed:     make(map[string]time.Time),
+	maxNonces := opts.MaxConsumedNonces
+	if maxNonces <= 0 {
+		maxNonces = DefaultMaxConsumedNonces
 	}
+	cooldown := opts.JWKSRefreshCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultJWKSRefreshCooldown
+	}
+	v := &Verifier{
+		keys:                      keys,
+		controlPlane:              strings.TrimRight(strings.TrimSpace(controlPlane), "/"),
+		bearerToken:               strings.TrimSpace(bearerToken),
+		client:                    client,
+		allowInsecureLoopbackJWKS: opts.AllowInsecureLoopbackJWKS,
+		jwksRefreshCooldown:       cooldown,
+		nonceStorePath:            strings.TrimSpace(opts.NonceStorePath),
+		maxConsumedNonces:         maxNonces,
+		consumed:                  make(map[string]time.Time),
+	}
+	if v.nonceStorePath != "" {
+		if err := v.loadNonceStoreLocked(time.Now().UTC()); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}
+
+// SetAllowInsecureLoopbackJWKS toggles explicit loopback-only HTTP JWKS allowance (intended for tests).
+func (v *Verifier) SetAllowInsecureLoopbackJWKS(allow bool) {
+	v.mu.Lock()
+	v.allowInsecureLoopbackJWKS = allow
+	v.mu.Unlock()
+}
+
+// SetJWKSRefreshCooldown sets the minimum cooldown interval between unknown-kid JWKS refreshes.
+func (v *Verifier) SetJWKSRefreshCooldown(d time.Duration) {
+	if d <= 0 {
+		d = DefaultJWKSRefreshCooldown
+	}
+	v.mu.Lock()
+	v.jwksRefreshCooldown = d
+	v.mu.Unlock()
+}
+
+// SetMaxConsumedNonces updates the strict entry cap of the consumed nonce store.
+func (v *Verifier) SetMaxConsumedNonces(maxEntries int) {
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxConsumedNonces
+	}
+	v.mu.Lock()
+	v.maxConsumedNonces = maxEntries
+	v.pruneAndBoundLocked(time.Now().UTC())
+	v.mu.Unlock()
+}
+
+// SetNonceStorePath configures (or clears when empty) the persistent nonce store file and loads existing entries.
+func (v *Verifier) SetNonceStorePath(path string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.nonceStorePath = strings.TrimSpace(path)
+	if v.nonceStorePath == "" {
+		return nil
+	}
+	return v.loadNonceStoreLocked(time.Now().UTC())
+}
+
+// ConsumedCount returns the number of active nonces tracked in the verifier store.
+func (v *Verifier) ConsumedCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.consumed)
+}
+
+func (v *Verifier) loadNonceStoreLocked(now time.Time) error {
+	raw, err := os.ReadFile(v.nonceStorePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read nonce store %s: %w", v.nonceStorePath, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var doc persistedNonceStore
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse nonce store %s: %w", v.nonceStorePath, err)
+	}
+	for n, expUnix := range doc.Nonces {
+		clean := strings.TrimSpace(n)
+		if clean == "" || expUnix <= 0 {
+			continue
+		}
+		v.consumed[clean] = time.Unix(expUnix, 0).UTC()
+	}
+	v.pruneAndBoundLocked(now)
+	return nil
+}
+
+func (v *Verifier) pruneAndBoundLocked(now time.Time) {
+	cutoff := now.Add(-5 * time.Minute)
+	for n, exp := range v.consumed {
+		if exp.Before(cutoff) {
+			delete(v.consumed, n)
+		}
+	}
+	if len(v.consumed) <= v.maxConsumedNonces {
+		return
+	}
+	type entry struct {
+		nonce string
+		exp   time.Time
+	}
+	all := make([]entry, 0, len(v.consumed))
+	for n, exp := range v.consumed {
+		all = append(all, entry{nonce: n, exp: exp})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].exp.Equal(all[j].exp) {
+			return all[i].nonce < all[j].nonce
+		}
+		return all[i].exp.Before(all[j].exp)
+	})
+	excess := len(all) - v.maxConsumedNonces
+	for i := 0; i < excess; i++ {
+		delete(v.consumed, all[i].nonce)
+	}
+}
+
+func (v *Verifier) persistNonceStoreLocked() error {
+	if v.nonceStorePath == "" {
+		return nil
+	}
+	dir := filepath.Dir(v.nonceStorePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create nonce store directory %s: %w", dir, err)
+	}
+	doc := persistedNonceStore{
+		Version: 1,
+		Nonces:  make(map[string]int64, len(v.consumed)),
+	}
+	for n, exp := range v.consumed {
+		doc.Nonces[n] = exp.UTC().Unix()
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("marshal nonce store: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".nonces-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp nonce store file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp nonce store file: %w", err)
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp nonce store file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp nonce store file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp nonce store file: %w", err)
+	}
+	if err := os.Rename(tmpPath, v.nonceStorePath); err != nil {
+		return fmt.Errorf("atomic rename nonce store file: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 // VerifyAndConsume validates the Ed25519 JWS signature, tenant/category/command binding,
@@ -274,10 +566,28 @@ func (v *Verifier) VerifyAndConsume(
 		return nil, errors.New("missing GO-Token kid")
 	}
 
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	pub, ok := v.keys.Get(hdr.Kid)
 	if !ok && v.controlPlane != "" {
-		_ = v.keys.LoadJWKSFromURL(ctx, v.client, v.controlPlane+"/.well-known/jwks.json")
-		pub, ok = v.keys.Get(hdr.Kid)
+		jwksURL := v.controlPlane + "/.well-known/jwks.json"
+		v.mu.Lock()
+		allowLoopback := v.allowInsecureLoopbackJWKS
+		shouldRefresh := v.lastJWKSRefresh.IsZero() || now.Sub(v.lastJWKSRefresh) >= v.jwksRefreshCooldown
+		if shouldRefresh {
+			v.lastJWKSRefresh = now
+		}
+		v.mu.Unlock()
+
+		if shouldRefresh {
+			if err := v.keys.LoadJWKSFromURLWithOptions(ctx, v.client, jwksURL, allowLoopback); err != nil {
+				if urlErr := ValidateJWKSURL(jwksURL, allowLoopback); urlErr != nil {
+					return nil, fmt.Errorf("JWKS refresh blocked: %w", urlErr)
+				}
+			}
+			pub, ok = v.keys.Get(hdr.Kid)
+		}
 	}
 	if !ok {
 		return nil, fmt.Errorf("untrusted or unknown GO-Token kid %q", hdr.Kid)
@@ -330,17 +640,13 @@ func (v *Verifier) VerifyAndConsume(
 		}
 	}
 
-	// Single-use nonce replay guard (local memory + remote TenantDO SQLite)
+	// Single-use nonce replay guard (bounded persistent local store + remote TenantDO SQLite)
 	expTime := time.Unix(claims.ExpiresAt, 0).UTC()
 	v.mu.Lock()
-	for n, exp := range v.consumed {
-		if exp.Before(now.Add(-5 * time.Minute)) {
-			delete(v.consumed, n)
-		}
-	}
+	v.pruneAndBoundLocked(now)
 	if _, alreadyUsed := v.consumed[cleanNonce]; alreadyUsed {
 		v.mu.Unlock()
-		return nil, errors.New("GO-Token nonce replay detected (local cache)")
+		return nil, errors.New("GO-Token nonce replay detected (local store)")
 	}
 	v.mu.Unlock()
 
@@ -356,6 +662,12 @@ func (v *Verifier) VerifyAndConsume(
 		return nil, errors.New("GO-Token nonce replay detected (concurrent use)")
 	}
 	v.consumed[cleanNonce] = expTime
+	v.pruneAndBoundLocked(now)
+	if err := v.persistNonceStoreLocked(); err != nil {
+		delete(v.consumed, cleanNonce)
+		v.mu.Unlock()
+		return nil, fmt.Errorf("persist consumed GO-Token nonce (fail-closed): %w", err)
+	}
 	v.mu.Unlock()
 
 	return &claims, nil

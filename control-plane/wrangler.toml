@@ -40,12 +40,44 @@ JWKS_CACHE_MAX_AGE = "300"
 # - OIDC_ISSUER_JWKS_URL    : Enterprise IdP JWKS URL for tenant_owner OIDC/WebAuthn session assertions
 # Note: There is NO global vendor god-mode secret or backdoor override key.
 
-[env.staging]
-name = "integrity-control-plane-v2-staging"
-workers_dev = true
+# IMPORTANT — Staging vs Production Isolation:
+# - NEVER assign production `integrityharness.dev` routes to `[env.staging]`.
+# - NEVER share `WITNESS_KEYRING_JSON`, `TENANT_BOOTSTRAP_SECRET`, or
+#   `BILLING_BRIDGE_SECRET` between `[env.staging]` and `[env.production]`.
+# - Deploy production exclusively via `wrangler deploy --env production`.
+
+[env.production]
+name = "integrity-control-plane-v2"
+workers_dev = false
 routes = [
   { pattern = "integrityharness.dev/api/v2/*", zone_name = "integrityharness.dev" },
   { pattern = "integrityharness.dev/.well-known/jwks.json", zone_name = "integrityharness.dev" },
+]
+
+[[env.production.durable_objects.bindings]]
+name = "TENANT_DO"
+class_name = "TenantDO"
+
+[[env.production.r2_buckets]]
+binding = "WORM_ARCHIVE"
+bucket_name = "integrity-worm-archive-prod"
+preview_bucket_name = "integrity-worm-archive-preview"
+
+[env.production.vars]
+ENVIRONMENT = "production"
+API_VERSION = "2.0"
+DEFAULT_MAX_HOSTS = "25"
+RATE_LIMIT_CAPACITY = "120"
+RATE_LIMIT_REFILL_PER_SEC = "20"
+JWKS_CACHE_MAX_AGE = "300"
+
+[env.staging]
+name = "integrity-control-plane-v2-staging"
+workers_dev = false
+# Bind staging strictly to a dedicated staging hostname (never production routes):
+routes = [
+  { pattern = "staging.integrityharness.dev/api/v2/*", zone_name = "integrityharness.dev" },
+  { pattern = "staging.integrityharness.dev/.well-known/jwks.json", zone_name = "integrityharness.dev" },
 ]
 
 [[env.staging.durable_objects.bindings]]

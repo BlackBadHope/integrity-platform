@@ -1121,3 +1121,104 @@ test("12. GET /api/v2/overview returns tenant dashboard state and enforces allow
 
   db.close();
 });
+
+// -----------------------------------------------------------------------------
+// 13. Anti-DO-Spawning Guard (Unauth Rejection) & Rate-Bucket SQLite Pruning
+// -----------------------------------------------------------------------------
+test("13. Edge Worker rejects unauthenticated/malformed requests BEFORE instantiating TenantDO and prunes expired rate_buckets", async () => {
+  const { tenantDo, keyRing, db } = await createTestTenant({ defaultMaxHosts: 10 });
+  let spawnCount = 0;
+
+  const env = {
+    keyRing,
+    TENANT_BOOTSTRAP_SECRET: "bootstrap-secret-xyz",
+    DEFAULT_MAX_HOSTS: "10",
+    RATE_LIMIT_CAPACITY: "100",
+    RATE_LIMIT_REFILL_PER_SEC: "50",
+    resolveTenantStub: () => {
+      spawnCount += 1;
+      return tenantDo;
+    },
+  };
+
+  // 1. Unauthenticated API call with attacker-chosen random X-Integrity-Tenant -> 401 & ZERO DO spawns
+  const unauthResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/hosts", {
+      headers: { "X-Integrity-Tenant": "attacker-random-tenant-99999" },
+    }),
+    env,
+  );
+  assert.equal(unauthResp.status, 401);
+  assert.equal(spawnCount, 0, "Unauthenticated request must NOT instantiate a TenantDO");
+
+  // 2. Malformed X-Integrity-Tenant header -> 400 & ZERO DO spawns
+  const badTenantResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/hosts", {
+      headers: {
+        Authorization: "Bearer some-dummy-token-123456",
+        "X-Integrity-Tenant": "../bad tenant!",
+      },
+    }),
+    env,
+  );
+  assert.equal(badTenantResp.status, 400);
+  assert.equal(spawnCount, 0, "Malformed tenant header must NOT instantiate a TenantDO");
+
+  // 3. Wrong bootstrap secret -> 401 & ZERO DO spawns
+  const badBootResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/tenants/bootstrap", {
+      method: "POST",
+      headers: {
+        "X-Integrity-Tenant": "attacker-boot-tenant",
+        "X-Bootstrap-Secret": "wrong-secret",
+      },
+    }),
+    env,
+  );
+  assert.equal(badBootResp.status, 401);
+  assert.equal(spawnCount, 0, "Invalid bootstrap secret must NOT instantiate a TenantDO");
+
+  // 4. Unknown path even with Bearer token -> 404 & ZERO DO spawns
+  const notFoundResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/nonexistent-endpoint", {
+      headers: {
+        Authorization: "Bearer some-dummy-token-123456",
+        "X-Integrity-Tenant": "attacker-404-tenant",
+      },
+    }),
+    env,
+  );
+  assert.equal(notFoundResp.status, 404);
+  assert.equal(spawnCount, 0, "Unknown route must NOT instantiate a TenantDO");
+
+  // 5. Public endpoints (health + jwks) MUST NOT instantiate any TenantDO
+  const healthResp = await handleRequest(
+    new Request("https://api.integrity.dev/api/v2/health", {
+      headers: { "X-Integrity-Tenant": "public-probe-tenant" },
+    }),
+    env,
+  );
+  assert.equal(healthResp.status, 200);
+  assert.equal(spawnCount, 0);
+
+  // 6. Expired rate_buckets rows MUST be pruned from TenantDO SQLite
+  const t0 = 1_700_000_000_000;
+  tenantDo.checkRateLimit("ip:198.51.100.1:tenant:t1", { capacity: 10, refillPerSec: 1, nowMs: t0 });
+  tenantDo.checkRateLimit("ip:198.51.100.2:tenant:t1", { capacity: 10, refillPerSec: 1, nowMs: t0 });
+  const beforeCount = Number(db.prepare("SELECT COUNT(*) AS cnt FROM rate_buckets").get().cnt);
+  assert.equal(beforeCount, 2);
+
+  // Advance clock by 2 hours (> 1 hour default TTL) and trigger prune
+  const tLater = t0 + 7_200_000;
+  tenantDo.checkRateLimit("ip:198.51.100.3:tenant:t1", {
+    capacity: 10,
+    refillPerSec: 1,
+    nowMs: tLater,
+    forcePrune: true,
+  });
+  const remainingRows = db.prepare("SELECT bucket_key FROM rate_buckets").all();
+  assert.equal(remainingRows.length, 1);
+  assert.equal(remainingRows[0].bucket_key, "ip:198.51.100.3:tenant:t1");
+
+  db.close();
+});

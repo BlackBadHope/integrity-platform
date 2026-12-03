@@ -270,6 +270,7 @@ const SCHEMA_STATEMENTS = [
     refill_per_sec REAL NOT NULL,
     updated_at_ms INTEGER NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_rate_buckets_updated ON rate_buckets (updated_at_ms)`,
   `CREATE TABLE IF NOT EXISTS tenant_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     tenant_id TEXT NOT NULL,
@@ -1417,12 +1418,40 @@ export class TenantDO {
   // ---------------------------------------------------------------------------
 
   /**
+   * Delete expired `rate_buckets` rows that have already refilled to full capacity and
+   * remained idle longer than `ttlMs`, preventing unbounded SQLite growth under IP churn.
+   * @param {number} [nowMs]
+   * @param {number} [ttlMs]
+   * @returns {number} number of pruned rows
+   */
+  pruneRateBuckets(nowMs = Date.now(), ttlMs = 3_600_000) {
+    const safeTtlMs = Math.max(60_000, Number(ttlMs) || 3_600_000);
+    const cutoffMs = nowMs - safeTtlMs;
+    const before = this.sql.exec("SELECT COUNT(*) AS cnt FROM rate_buckets WHERE updated_at_ms < ?", cutoffMs).toArray();
+    const expiredCount = Number(before[0]?.cnt || 0);
+    if (expiredCount > 0) {
+      this.sql.exec("DELETE FROM rate_buckets WHERE updated_at_ms < ?", cutoffMs);
+    }
+    return expiredCount;
+  }
+
+  /**
    * Consume tokens from an atomic per-IP/tenant SQLite token bucket.
    * @param {string} bucketKey
-   * @param {{ capacity?: number, refillPerSec?: number, cost?: number, nowMs?: number }} [opts]
+   * @param {{ capacity?: number, refillPerSec?: number, cost?: number, nowMs?: number, pruneTtlMs?: number, forcePrune?: boolean }} [opts]
    */
-  checkRateLimit(bucketKey, { capacity = 120, refillPerSec = 20, cost = 1, nowMs = Date.now() } = {}) {
+  checkRateLimit(
+    bucketKey,
+    { capacity = 120, refillPerSec = 20, cost = 1, nowMs = Date.now(), pruneTtlMs = 3_600_000, forcePrune = false } = {},
+  ) {
     return this.storage.transactionSync(() => {
+      this._rateLimitOps = (this._rateLimitOps || 0) + 1;
+      if (forcePrune || this._rateLimitOps % 32 === 0) {
+        const fullRefillMs = Math.ceil((capacity / Math.max(0.001, refillPerSec)) * 1000);
+        const effectiveTtlMs = Math.max(60_000, Number(pruneTtlMs) || 3_600_000, fullRefillMs);
+        this.sql.exec("DELETE FROM rate_buckets WHERE updated_at_ms < ?", nowMs - effectiveTtlMs);
+      }
+
       const rows = this.sql
         .exec("SELECT tokens, capacity, refill_per_sec, updated_at_ms FROM rate_buckets WHERE bucket_key = ?", bucketKey)
         .toArray();

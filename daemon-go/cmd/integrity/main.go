@@ -19,7 +19,7 @@ import (
 	"github.com/BlackBadHope/integrity-platform/daemon-go/internal/ipc"
 )
 
-const version = "2.0.0"
+const version = "2.0.0-alpha.2"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))

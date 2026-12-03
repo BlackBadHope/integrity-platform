@@ -143,6 +143,8 @@ test("Cross-Language E2E: compiled Go integrity + integrityd <-> live worker.mjs
         "-tenant", TENANT_ID,
         "-control-plane", cp.baseUrl,
         "-token", cp.daemonKey.token,
+        "-nonce-store", path.join(workDir, "consumed_nonces.json"),
+        "-allow-insecure-loopback-jwks",
       ],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
