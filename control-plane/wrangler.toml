@@ -58,10 +58,12 @@ routes = [
 name = "TENANT_DO"
 class_name = "TenantDO"
 
-[[env.production.r2_buckets]]
-binding = "WORM_ARCHIVE"
-bucket_name = "integrity-worm-archive-prod"
-preview_bucket_name = "integrity-worm-archive-preview"
+# Optional cold WORM R2 archive (uncomment once R2 is enabled in Cloudflare Dashboard
+# and bucket `integrity-worm-archive-prod` is provisioned; TenantDO treats WORM_ARCHIVE as optional):
+# [[env.production.r2_buckets]]
+# binding = "WORM_ARCHIVE"
+# bucket_name = "integrity-worm-archive-prod"
+# preview_bucket_name = "integrity-worm-archive-preview"
 
 [env.production.vars]
 ENVIRONMENT = "production"
